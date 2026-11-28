@@ -156,6 +156,10 @@ class PooledState(NamedTuple):
     diagonal: DiagonalState
     reached: Any  # this chain has spent the current window's budget
     pending: Any  # a pooled window closed; install when the current trajectory ends
+    fresh: Any  # the window closed in this round; the batch pools it after the step
+    seen: Any  # this chain's own log-diagonal of the closed window (stability monitor)
+    seen_fit: Any  # this chain's own log-diagonal of the closed window's fitted moments
+    seen_weight: Any  # the trajectories behind seen_fit
     metric: Any  # the pooled diagonal to install
     stable: Any  # the pooled stability decision for that window
     span: Any  # its stability range
@@ -207,14 +211,19 @@ def _initial(
         )
         if pooled:
             no = jnp.bool_(False)
+            unknown = jnp.full_like(position, jnp.nan)
             fit = PooledState(
                 fit,
                 no,
                 no,
+                no,
+                unknown,
+                unknown,
+                jnp.zeros((), position.dtype),
                 metric,
                 no,
                 jnp.full((), jnp.nan, position.dtype),
-                jnp.full_like(position, jnp.nan),
+                unknown,
             )
     counts = jnp.zeros(n_windows, jnp.int32)
     return Adaptation(
@@ -409,12 +418,13 @@ def _pooled_diagonal(
     cost,
     boundary,
 ):
-    """Shared metric windows across all lanes (AdaptiveWindows(pooled=True)).
+    """One chain's step of shared metric windows (AdaptiveWindows(pooled=True)).
 
     A window closes, for every chain at once, in the round in which every chain still
-    fitting has spent the window's budget and no chain holds an uninstalled result. All
-    chains then compute the same pooled diagonal and stability decision from their
-    within-chain window moments, and each installs it when its current trajectory ends.
+    fitting has spent the window's budget and no chain holds an uninstalled result. Each
+    closing chain records its own log-diagonal of the window; `_pool_windows` then pools
+    them across the batch after the step. A chain installs the pooled result when a later
+    trajectory ends, so a metric never changes inside a trajectory.
     """
     pool = stats.fit
     phase = stats.phase
@@ -430,7 +440,7 @@ def _pooled_diagonal(
     short = total((taking_part & ~reached).astype(jnp.int32))
     holding = total((lane.active & pool.pending).astype(jnp.int32))
     close = taking_part & (short == 0) & (holding == 0)
-    install = (pool.pending | close) & ended
+    install = pool.pending & ~pool.fresh & ended
     diagonal, _, _, _, evidence, (window_seen, active_seen) = _update_diagonal(
         policy,
         schedule,
@@ -448,42 +458,62 @@ def _pooled_diagonal(
         final,
         observed=True,
     )
-    dtype = stats.metric.dtype
 
-    def pooled_variance(seen):
-        weight = jnp.where(taking_part, seen.weight, 0).astype(dtype)
-        weights = total(weight)
-        return total(weight * seen.moments.var) / jnp.maximum(weights, 1), weights
+    def own(seen):
+        value = _log_diagonal(seen.moments.var, policy.estimator)
+        return jnp.where(jnp.isfinite(value), value, jnp.nan)
 
-    window_var, _ = pooled_variance(window_seen)
-    fit_var, weight = pooled_variance(active_seen)
-    chains = total(taking_part.astype(dtype))
-    log_old = total(jnp.where(taking_part, jnp.log(stats.metric), 0)) / jnp.maximum(
-        chains, 1
+    weight = active_seen.weight.astype(pool.seen_weight.dtype)
+    fit = pool._replace(
+        diagonal=diagonal,
+        reached=reached & ~install,
+        pending=(pool.pending | close) & ~install,
+        fresh=close,
+        seen=jnp.where(close, own(window_seen), pool.seen),
+        seen_fit=jnp.where(close, own(active_seen), pool.seen_fit),
+        seen_weight=jnp.where(close, weight, pool.seen_weight),
     )
-    candidate = _log_diagonal(window_var, policy.estimator)
-    change = 0.5 * (candidate - pool.shape)
-    span = jnp.max(change) - jnp.min(change)
-    stable = jnp.all(jnp.isfinite(change)) & (span < jnp.log(schedule.tolerance))
-    fitted = _inverse_mass(
-        fit_var, jnp.exp(log_old), weight, policy.estimator, policy.shrinkage
-    )
-    held_metric = jnp.where(close, fitted, pool.metric)
-    held_stable = jnp.where(close, stable, pool.stable)
-    held_span = jnp.where(close, span, pool.span)
-    fit = PooledState(
-        diagonal,
-        reached & ~install,
-        (pool.pending | close) & ~install,
-        held_metric,
-        held_stable,
-        held_span,
-        jnp.where(close, candidate, pool.shape),
-    )
-    metric = jnp.where(install, held_metric, stats.metric)
+    metric = jnp.where(install, pool.metric, stats.metric)
     # In the final window each chain calibrates its step size on its own clock.
     boundary = jnp.where(final, boundary, install)
-    return fit, metric, boundary, held_stable, held_span, evidence
+    return fit, metric, boundary, pool.stable, pool.span, evidence
+
+
+def _pool_windows(stats, policy, schedule):
+    """Pool the chains whose shared window closed in this round (batched stats).
+
+    The pooled log-diagonal is the per-coordinate median of the closing chains' own
+    window log-diagonals, so a minority of chains stuck in a bad region cannot move it.
+    It is compared with the previous pooled window for the stability test, and shrunk
+    toward the chains' geometric-mean metric by the total trajectory weight, as a
+    chain's own fit is. Runs only in rounds in which a window closed.
+    """
+
+    def combine(stats):
+        pool = stats.fit
+        fresh = pool.fresh
+        rows = fresh[:, None]
+        candidate = jnp.nanmedian(jnp.where(rows, pool.seen, jnp.nan), axis=0)
+        fit_log = jnp.nanmedian(jnp.where(rows, pool.seen_fit, jnp.nan), axis=0)
+        weight = jnp.sum(jnp.where(fresh, pool.seen_weight, 0))
+        count = jnp.sum(fresh).astype(weight.dtype)
+        log_old = jnp.sum(jnp.where(rows, jnp.log(stats.metric), 0), axis=0) / count
+        change = 0.5 * (candidate - pool.shape[jnp.argmax(fresh)])
+        span = jnp.max(change) - jnp.min(change)
+        stable = jnp.all(jnp.isfinite(change)) & (span < jnp.log(schedule.tolerance))
+        share = weight / jnp.maximum(weight + policy.shrinkage, 1)
+        value = jnp.exp(log_old + share * (fit_log - log_old))
+        fitted = jnp.where(jnp.isfinite(value) & (value > 0), value, jnp.exp(log_old))
+        pooled = pool._replace(
+            fresh=jnp.zeros_like(fresh),
+            metric=jnp.where(rows, fitted, pool.metric),
+            stable=jnp.where(fresh, stable, pool.stable),
+            span=jnp.where(fresh, span, pool.span),
+            shape=jnp.where(rows, candidate, pool.shape),
+        )
+        return stats._replace(fit=pooled)
+
+    return jax.lax.cond(jnp.any(stats.fit.fresh), combine, lambda stats: stats, stats)
 
 
 def _warm_step(
@@ -693,7 +723,10 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
 
         def iteration(state):
             next_state = advance(chains, *state)
-            return jax.vmap(_where)(state[0].active, next_state, state)
+            lanes, stats = jax.vmap(_where)(state[0].active, next_state, state)
+            if getattr(schedule, "pooled", False):
+                stats = _pool_windows(stats, policy, schedule)
+            return lanes, stats
 
         def busy(state):
             active = state[0].active

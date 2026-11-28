@@ -1,5 +1,7 @@
 """Pooled metric windows: AdaptiveWindows(pooled=True)."""
 
+from functools import partial
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +18,7 @@ from batched_nuts import (
     sample_batches,
     warmup,
 )
+from batched_nuts.warmup import _initial, _pool_windows
 
 SCALES = np.array([0.3, 1.0, 3.0])
 
@@ -50,9 +53,69 @@ def test_default_schedule_is_unpooled():
         AdaptiveWindows(pooled=1)
 
 
-def test_pooled_metric_is_the_within_chain_pool_of_every_chain():
-    """With one leapfrog per trajectory every chain closes and installs in the same round,
-    so the installed diagonal can be recomputed from each chain's window evidence."""
+def batched_pool_state(n, d, metric):
+    """Initial batched adaptation state for pooled windows, as warmup builds it."""
+    position = jnp.zeros((n, d))
+    return jax.vmap(
+        partial(_initial, n_windows=3, policy=DiagonalAdaptation(), pooled=True)
+    )(position, position, jnp.full(n, 0.5), jnp.asarray(metric))
+
+
+def test_pool_windows_takes_the_median_of_the_closing_chains():
+    n, d = 5, 4
+    rng = np.random.default_rng(0)
+    metric = np.exp(rng.normal(size=(n, d)))
+    stats = batched_pool_state(n, d, metric)
+    seen = rng.normal(size=(n, d))
+    seen_fit = rng.normal(size=(n, d))
+    seen[4] = 40.0  # one chain far off: the median ignores it
+    seen_fit[4] = -40.0
+    seen_fit[1, 2] = np.nan  # an unidentified coordinate drops out of its median only
+    fresh = np.ones(n, bool)  # every chain closes, the outlier included
+    previous = rng.normal(size=d)
+    weight = np.array([10.0, 12.0, 9.0, 11.0, 3.0])
+    pool = stats.fit._replace(
+        fresh=jnp.asarray(fresh),
+        seen=jnp.asarray(seen),
+        seen_fit=jnp.asarray(seen_fit),
+        seen_weight=jnp.asarray(weight),
+        shape=jnp.broadcast_to(jnp.asarray(previous), (n, d)),
+    )
+    schedule = AdaptiveWindows(pooled=True, tolerance=2.0)
+    out = jax.jit(lambda s: _pool_windows(s, DiagonalAdaptation(), schedule))(
+        stats._replace(fit=pool)
+    ).fit
+
+    candidate = np.median(seen, axis=0)
+    fit_log = np.nanmedian(seen_fit, axis=0)
+    log_old = np.log(metric).mean(axis=0)
+    share = weight.sum() / (weight.sum() + 3.0)
+    expected = np.exp(log_old + share * (fit_log - log_old))
+    change = 0.5 * (candidate - previous)
+    span = change.max() - change.min()
+    assert not np.asarray(out.fresh).any()
+    np.testing.assert_allclose(np.asarray(out.metric), np.broadcast_to(expected, (n, d)))
+    np.testing.assert_allclose(np.asarray(out.shape), np.broadcast_to(candidate, (n, d)))
+    np.testing.assert_allclose(np.asarray(out.span), span)
+    assert (np.asarray(out.stable) == (span < np.log(2.0))).all()
+    assert np.abs(candidate).max() < 5 and np.abs(fit_log).max() < 5  # outlier ignored
+
+    # Chains that did not close keep their state; a round without a close is a no-op.
+    fresh[2:] = False
+    pool = pool._replace(fresh=jnp.asarray(fresh))
+    out = _pool_windows(stats._replace(fit=pool), DiagonalAdaptation(), schedule).fit
+    np.testing.assert_array_equal(np.asarray(out.metric)[2:], metric[2:])
+    candidate = np.median(seen[:2], axis=0)
+    np.testing.assert_allclose(np.asarray(out.shape)[0], candidate)
+    idle = pool._replace(fresh=jnp.zeros(n, bool))
+    out = _pool_windows(stats._replace(fit=idle), DiagonalAdaptation(), schedule).fit
+    for a, b in zip(jax.tree.leaves(out), jax.tree.leaves(idle), strict=True):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_pooled_chains_share_every_window_and_its_decision():
+    """With one leapfrog per trajectory every chain closes in the same round and installs
+    the pooled result one trajectory later, in the same round as every other chain."""
     n = 6
     jobs = jobs_for(n)
     schedule = AdaptiveWindows(
@@ -68,42 +131,23 @@ def test_pooled_metric_is_the_within_chain_pool_of_every_chain():
     trained = warmup(gaussian, jobs, **options)
     metric = np.asarray(trained.jobs.inverse_mass)
     np.testing.assert_array_equal(metric, np.broadcast_to(metric[0], metric.shape))
+    np.testing.assert_allclose(metric[0], SCALES**2, rtol=0.5)
 
     events = []
     for _ in sample_batches(
-        gaussian,
-        jobs,
-        on_warmup=events.extend,
-        include_window_evidence=True,
-        max_rounds=2000,
-        **options,
+        gaussian, jobs, on_warmup=events.extend, max_rounds=2000, **options
     ):
         pass
     last = len(schedule.lengths()) - 1
     closes = closes_by_window(events, last)
     assert len(closes) >= 2
-    current = np.asarray(jobs.inverse_mass)
-    previous_shape = None
     for window in sorted(closes):
         rows = sorted(closes[window], key=lambda e: e.job)
         assert [e.job for e in rows] == list(range(n))
-        assert len({e.round for e in rows}) == 1  # one shared close and install round
-        weights = np.array([e.evidence.weight for e in rows], float)
-        position = weights @ np.array([e.evidence.position_variance for e in rows])
-        gradient = weights @ np.array([e.evidence.gradient_variance for e in rows])
-        total = weights.sum()
-        shape = 0.5 * (np.log(position / total) - np.log(gradient / total))
-        log_old = np.log(current).mean(axis=0)
-        fitted = np.exp(log_old + total / (total + 3.0) * (shape - log_old))
-        if previous_shape is not None:
-            change = 0.5 * (shape - previous_shape)
-            span = change.max() - change.min()
-            for e in rows:
-                np.testing.assert_allclose(e.stability_range, span, rtol=1e-10)
-                assert e.stable == (span < np.log(schedule.tolerance))
-        previous_shape = shape
-        current = np.broadcast_to(fitted, current.shape)
-    np.testing.assert_allclose(metric[0], current[0], rtol=1e-10)
+        assert len({e.round for e in rows}) == 1
+        assert len({e.stable for e in rows}) == 1
+        assert len({e.stability_range for e in rows}) == 1
+    assert rows[0].stable  # the last metric window passed the pooled test
 
 
 def test_pooled_windows_wait_for_every_chain_and_each_trajectory():

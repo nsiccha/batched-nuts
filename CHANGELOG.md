@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.12
+
+Pooled metric windows take the per-coordinate median of the chains' own window
+diagonals instead of pooling their variances. In 0.1.11 a few chains stuck in a
+bad region dominated the pooled variances, so from dispersed starts on a
+hierarchical model the pooled stability test could fail window after window.
+The pool is now computed once per closing round across the batch, and each chain
+installs it when its next trajectory ends. The README now says when pooled
+windows suit a run: chains that start near the posterior.
+
 ## 0.1.11
 
 `AdaptiveWindows(pooled=True)` shares metric windows across chains on one

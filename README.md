@@ -196,16 +196,25 @@ fit = batched_nuts.warmup(logdensity, jobs, data=obs, schedule=schedule)
 Each chain counts its own gradients in the current window as usual. A chain that
 has spent the window's budget keeps sampling and adding evidence to its window.
 The window closes for all chains in the round in which every chain still fitting
-has spent the budget. At that point every chain computes the same diagonal from
-the chains' window moments: each chain's position and gradient variances about its
-own window mean, averaged with weights equal to its trajectory counts. Spread
-between chains that have not yet met does not enter the estimate. The stability
-test compares this pooled diagonal with the previous window's, with the usual
-`tolerance` and `max_windows`. Each chain installs the pooled diagonal and moves
-to the next window when its current trajectory ends, so a metric never changes
-inside a trajectory. Exhausting `max_windows` fails every chain. After the pooled
+has spent the budget. Each chain fits its own diagonal to the window, from its
+position and gradient variances about its own window mean, and the pooled log
+diagonal is the per-coordinate median of the chains' fits. Spread between chains
+does not enter it, and a minority of chains stuck in a bad region cannot move it.
+The stability test compares this pooled diagonal with the previous window's, with
+the usual `tolerance` and `max_windows`; the installed diagonal is shrunk toward
+the chains' previous metric by the total trajectory count. Each chain installs the
+pooled diagonal and moves to the next window when a later trajectory ends, so a
+metric never changes inside a trajectory. Exhausting `max_windows` fails every chain. After the pooled
 test passes, each chain runs the final step-size window on its own clock and
 freezes on its own; dual averaging remains per chain throughout.
+
+Pooled windows freeze every chain together, including chains that have not yet
+reached the bulk of the posterior: unlike per-chain windows, a chain whose own
+diagonal is still changing does not hold itself back. Use them for chains that
+start near the posterior, for example from draws of a fitted initializer, and
+check R-hat across chains. From dispersed starts on a hierarchical model, chains
+still stuck in a funnel neck freeze with the others and their draws bias the
+pooled estimates until they mix.
 
 Pooling requires one shared dataset (omit `Jobs.dataset`, or give every job the
 same index), every chain running from the start (`warmup` needs `num_lanes` at

@@ -26,6 +26,7 @@ from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation
 from batched_nuts.warmup import (
     _compiled_warmup,
     _initial,
+    _pool_windows,
     _prepare_warmup,
     _StepEvents,
     _warm_step,
@@ -152,6 +153,8 @@ def _mixed_loop(
                 axis_name="lanes",
             )(chains, state.lanes, stats, keys)
             chains, lanes, stats, records, done = result[:5]
+            if getattr(schedule, "pooled", False):
+                stats = _pool_windows(stats, policy, schedule)
             events = result[5] if observe else None
             state = state._replace(
                 lanes=lanes,
