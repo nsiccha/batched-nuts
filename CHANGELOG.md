@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.11
+
+`AdaptiveWindows(pooled=True)` shares metric windows across chains on one
+dataset. A window closes once every chain has spent its budget; the diagonal and
+the stability test use the chains' within-chain window moments pooled together,
+and each chain installs the result when its current trajectory ends. The final
+step-size window stays per chain. The default `pooled=False` leaves warmup and
+streams unchanged.
+
 ## 0.1.10
 
 Sampling and warmup accept a single runtime dataset in `data` when

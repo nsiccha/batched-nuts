@@ -150,6 +150,22 @@ class DiagonalState(NamedTuple):
     last_shape: Any
 
 
+class PooledState(NamedTuple):
+    """A chain's diagonal fit plus the pooled window result it has yet to install."""
+
+    diagonal: DiagonalState
+    reached: Any  # this chain has spent the current window's budget
+    pending: Any  # a pooled window closed; install when the current trajectory ends
+    metric: Any  # the pooled diagonal to install
+    stable: Any  # the pooled stability decision for that window
+    span: Any  # its stability range
+    shape: Any  # the pooled log-diagonal of the last closed window
+
+    @property
+    def window(self):
+        return self.diagonal.window
+
+
 class Adaptation(NamedTuple):
     step: Any
     metric: Any
@@ -163,7 +179,16 @@ class Adaptation(NamedTuple):
     divergences: Any
 
 
-def _initial(position, grad, step, metric, n_windows, include_initial=False, policy=None):
+def _initial(
+    position,
+    grad,
+    step,
+    metric,
+    n_windows,
+    include_initial=False,
+    policy=None,
+    pooled=False,
+):
     zero = jnp.int32(0)
     if isinstance(policy, StructuredAdaptation):
         fit = _window(metric, policy.capacity)
@@ -180,6 +205,17 @@ def _initial(position, grad, step, metric, n_windows, include_initial=False, pol
             _empty_evidence(point),
             jnp.full_like(position, jnp.nan),
         )
+        if pooled:
+            no = jnp.bool_(False)
+            fit = PooledState(
+                fit,
+                no,
+                no,
+                metric,
+                no,
+                jnp.full((), jnp.nan, position.dtype),
+                jnp.full_like(position, jnp.nan),
+            )
     counts = jnp.zeros(n_windows, jnp.int32)
     return Adaptation(
         step, metric, _start_dual(step), 0 * step, fit, zero, False, counts, counts, counts
@@ -268,6 +304,7 @@ def _update_diagonal(
     metric,
     boundary,
     final,
+    observed=False,
 ):
     adaptive = isinstance(schedule, AdaptiveWindows)
     monitor = (schedule.evidence or policy.evidence) if adaptive else policy.evidence
@@ -296,6 +333,7 @@ def _update_diagonal(
         # Fit the diagnostic separately on disjoint windows, even if the installed
         # diagonal keeps all its history or uses a different trajectory source.
         window = _observe(window, observations[monitor], policy.variance)
+        window_seen = window
         candidate = _log_diagonal(window.moments.var, policy.estimator)
         change = 0.5 * (candidate - shape)
         span = jnp.max(change) - jnp.min(change)
@@ -305,6 +343,7 @@ def _update_diagonal(
         window = _where(boundary, empty, window)
 
     active = _observe(stats.active, observation, policy.variance)
+    active_seen = active
     background = stats.background
     switch_work = stats.switch_work + _clock(
         policy.switch_clock or schedule.clock, rec.num_integration_steps, 1
@@ -349,7 +388,102 @@ def _update_diagonal(
         _where(final, stats.window, window),
         shape,
     )
+    if observed:
+        return fit, metric, stable, span, evidence, (window_seen, active_seen)
     return fit, metric, stable, span, evidence
+
+
+def _pooled_diagonal(
+    policy,
+    schedule,
+    lane,
+    rec,
+    ended,
+    leaf,
+    prob,
+    delta,
+    take_leaf,
+    take_tree,
+    stats,
+    budgets,
+    cost,
+    boundary,
+):
+    """Shared metric windows across all lanes (AdaptiveWindows(pooled=True)).
+
+    A window closes, for every chain at once, in the round in which every chain still
+    fitting has spent the window's budget and no chain holds an uninstalled result. All
+    chains then compute the same pooled diagonal and stability decision from their
+    within-chain window moments, and each installs it when its current trajectory ends.
+    """
+    pool = stats.fit
+    phase = stats.phase
+    last = budgets.size - 1
+    final = phase == last
+    fitting = phase < last
+    reached = pool.reached | (ended & fitting & (cost >= budgets[phase]))
+    taking_part = lane.active & fitting & ~pool.pending
+
+    def total(x):
+        return jax.lax.psum(x, "lanes")
+
+    short = total((taking_part & ~reached).astype(jnp.int32))
+    holding = total((lane.active & pool.pending).astype(jnp.int32))
+    close = taking_part & (short == 0) & (holding == 0)
+    install = (pool.pending | close) & ended
+    diagonal, _, _, _, evidence, (window_seen, active_seen) = _update_diagonal(
+        policy,
+        schedule,
+        lane,
+        rec,
+        ended,
+        leaf,
+        prob,
+        delta,
+        take_leaf,
+        take_tree,
+        pool.diagonal,
+        stats.metric,
+        install,
+        final,
+        observed=True,
+    )
+    dtype = stats.metric.dtype
+
+    def pooled_variance(seen):
+        weight = jnp.where(taking_part, seen.weight, 0).astype(dtype)
+        weights = total(weight)
+        return total(weight * seen.moments.var) / jnp.maximum(weights, 1), weights
+
+    window_var, _ = pooled_variance(window_seen)
+    fit_var, weight = pooled_variance(active_seen)
+    chains = total(taking_part.astype(dtype))
+    log_old = total(jnp.where(taking_part, jnp.log(stats.metric), 0)) / jnp.maximum(
+        chains, 1
+    )
+    candidate = _log_diagonal(window_var, policy.estimator)
+    change = 0.5 * (candidate - pool.shape)
+    span = jnp.max(change) - jnp.min(change)
+    stable = jnp.all(jnp.isfinite(change)) & (span < jnp.log(schedule.tolerance))
+    fitted = _inverse_mass(
+        fit_var, jnp.exp(log_old), weight, policy.estimator, policy.shrinkage
+    )
+    held_metric = jnp.where(close, fitted, pool.metric)
+    held_stable = jnp.where(close, stable, pool.stable)
+    held_span = jnp.where(close, span, pool.span)
+    fit = PooledState(
+        diagonal,
+        reached & ~install,
+        (pool.pending | close) & ~install,
+        held_metric,
+        held_stable,
+        held_span,
+        jnp.where(close, candidate, pool.shape),
+    )
+    metric = jnp.where(install, held_metric, stats.metric)
+    # In the final window each chain calibrates its step size on its own clock.
+    boundary = jnp.where(final, boundary, install)
+    return fit, metric, boundary, held_stable, held_span, evidence
 
 
 def _warm_step(
@@ -385,7 +519,24 @@ def _warm_step(
     boundary = ended & (jnp.where(final, final_cost, cost) >= budgets[phase])
     adaptive = isinstance(schedule, AdaptiveWindows)
     span = evidence = None
-    if isinstance(policy, StructuredAdaptation):
+    if adaptive and schedule.pooled:
+        fit, metric, boundary, stable, span, evidence = _pooled_diagonal(
+            policy,
+            schedule,
+            lane,
+            rec,
+            ended,
+            leaf,
+            prob,
+            delta,
+            take_leaf,
+            take_tree,
+            stats,
+            budgets,
+            cost,
+            boundary,
+        )
+    elif isinstance(policy, StructuredAdaptation):
         fit, metric, stable = _update_window(
             stats.fit,
             stats.metric,
@@ -504,6 +655,7 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
                 n_windows=n_windows,
                 policy=policy,
                 include_initial=getattr(policy, "include_initial", False),
+                pooled=getattr(schedule, "pooled", False),
             )
         )(
             lanes.proposal.position,
@@ -634,6 +786,8 @@ def _prepare_warmup(
     width = n_jobs if num_lanes is None else min(index(num_lanes), n_jobs)
     if width < 1 or dim < 1:
         raise ValueError("Warmup requires a chain, a coordinate and a lane.")
+    if getattr(schedule, "pooled", False):
+        _check_pooled(diagonal, structured, queue, width, n_jobs)
     for name, shape in (("step_size", (n_jobs,)), ("inverse_mass", (n_jobs, dim))):
         if name == "inverse_mass" and isinstance(queue.inverse_mass, MetricFactor):
             continue
@@ -649,6 +803,26 @@ def _prepare_warmup(
             inverse_mass=_prepare_factor(queue.inverse_mass, structured.max_reflections)
         )
     return logdensity, queue, width, budgets, structured or diagonal, schedule, max_depth
+
+
+def _check_pooled(diagonal, structured, queue, width, n_jobs):
+    if structured is not None or isinstance(queue.inverse_mass, MetricFactor):
+        raise ValueError("Pooled windows fit a diagonal metric; omit structured factors.")
+    if (
+        diagonal.memory != "window"
+        or diagonal.update_interval != "window"
+        or diagonal.switch_interval != "window"
+    ):
+        raise ValueError(
+            "Pooled windows install the pooled diagonal at window boundaries: use "
+            'memory, update_interval and switch_interval "window".'
+        )
+    if queue.dataset is not None and np.unique(np.asarray(queue.dataset)).size > 1:
+        raise ValueError("Pooled windows require every chain to share one dataset.")
+    if width < n_jobs:
+        raise ValueError(
+            "Pooled windows require every chain to run at once: one lane per job."
+        )
 
 
 def warmup(
@@ -702,7 +876,14 @@ def warmup(
     dtype = queue.position.dtype
     n_windows = len(budgets)
     lanes, chains = _empty_lanes(width, dim, dtype, max_depth, data, queue.inverse_mass)
-    stats = jax.vmap(partial(_initial, n_windows=n_windows, policy=policy))(
+    stats = jax.vmap(
+        partial(
+            _initial,
+            n_windows=n_windows,
+            policy=policy,
+            pooled=getattr(schedule, "pooled", False),
+        )
+    )(
         lanes.proposal.position,
         lanes.proposal.grad,
         jnp.ones(width, dtype),

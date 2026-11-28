@@ -183,6 +183,38 @@ test a different source from the fitted metric. On exhaustion of `max_windows` w
 raises an error identifying the affected jobs. Unused metric windows have zero counts.
 The last column always records final step-size calibration.
 
+### Pooled metric windows
+
+When every chain targets the same posterior, the chains can share their metric
+windows. Set `AdaptiveWindows(pooled=True)`:
+
+```python
+schedule = batched_nuts.AdaptiveWindows(pooled=True)
+fit = batched_nuts.warmup(logdensity, jobs, data=obs, schedule=schedule)
+```
+
+Each chain counts its own gradients in the current window as usual. A chain that
+has spent the window's budget keeps sampling and adding evidence to its window.
+The window closes for all chains in the round in which every chain still fitting
+has spent the budget. At that point every chain computes the same diagonal from
+the chains' window moments: each chain's position and gradient variances about its
+own window mean, averaged with weights equal to its trajectory counts. Spread
+between chains that have not yet met does not enter the estimate. The stability
+test compares this pooled diagonal with the previous window's, with the usual
+`tolerance` and `max_windows`. Each chain installs the pooled diagonal and moves
+to the next window when its current trajectory ends, so a metric never changes
+inside a trajectory. Exhausting `max_windows` fails every chain. After the pooled
+test passes, each chain runs the final step-size window on its own clock and
+freezes on its own; dual averaging remains per chain throughout.
+
+Pooling requires one shared dataset (omit `Jobs.dataset`, or give every job the
+same index), every chain running from the start (`warmup` needs `num_lanes` at
+least the number of jobs), and the diagonal policy's default window memory,
+updates and switches. Structured factors are not pooled. Branching is allowed:
+children start frozen. In `on_warmup` events a pooled window closes for each chain
+at its install round; `stable` and `stability_range` give the pooled comparison,
+while `WindowEvidence` remains the chain's own window.
+
 ## Correlated metrics
 
 A job can carry a factor `L` of its inverse mass `L @ L.T`. With a Pathfinder

@@ -474,7 +474,14 @@ def _prepare_stream(
         state, chains = _empty(width, dim, dtype, max_depth, size, data, metric)
         stats = None
         if schedule is not None:
-            stats = jax.vmap(partial(_initial, n_windows=len(lengths), policy=policy))(
+            stats = jax.vmap(
+                partial(
+                    _initial,
+                    n_windows=len(lengths),
+                    policy=policy,
+                    pooled=getattr(schedule, "pooled", False),
+                )
+            )(
                 state.lanes.proposal.position,
                 state.lanes.proposal.grad,
                 chains.step_size,

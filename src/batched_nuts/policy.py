@@ -77,7 +77,12 @@ class FixedWindows:
 
 @dataclass(frozen=True)
 class AdaptiveWindows:
-    """End metric fitting when consecutive disjoint windows agree on diagonal shape."""
+    """End metric fitting when consecutive disjoint windows agree on diagonal shape.
+
+    With pooled=True, all chains share their metric windows: a window closes once every
+    chain has spent its budget, and the diagonal and the stability test use the chains'
+    within-chain moments pooled together. The final step-size window stays per chain.
+    """
 
     first_window: int = 1000
     growth: int = 2
@@ -87,10 +92,13 @@ class AdaptiveWindows:
     clock: str = "gradients"
     final_clock: str | None = "transitions"
     evidence: str | None = None
+    pooled: bool = False
 
     def __post_init__(self):
         _validate_clocks(self.clock, self.final_clock)
         _choice("evidence", self.evidence, (None, *SOURCES))
+        if not isinstance(self.pooled, bool):
+            raise TypeError("pooled must be a boolean.")
         _positive(self.first_window, "first_window")
         _positive(self.final_window, "final_window")
         _positive(self.growth, "growth")
