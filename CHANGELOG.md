@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.1.13
+
+`PooledStreaming()` shares one warmup among all chains on one dataset, for
+chains that start in one region, for example from an initializer's handoff.
+It has no windows and no length or count limit. Every round, the trajectories
+that end in any chain update one diagonal metric, from position and gradient
+moments pooled about the common mean, and one step size, from each
+trajectory's acceptance at the step size it used. Each chain installs the
+estimates when its own trajectory ends. Warmup stops in the first round in
+which both estimates have stayed within `tolerance` of their lagged values
+while their evidence doubled and their standard errors, with chains as
+independent clusters, are within it too. In that round every chain installs
+the final estimates and starts sampling; a warmup trajectory still in progress
+is abandoned. `jitter` gives warmup trajectories log-normal step sizes about
+the shared one.
+
+`PooledStreaming` replaces `AdaptiveWindows(pooled=True)` of 0.1.11 and 0.1.12,
+which is removed: passing `pooled` now raises `TypeError`. Other schedules and
+their output are unchanged.
+
 ## 0.1.12
 
 Pooled metric windows take the per-coordinate median of the chains' own window

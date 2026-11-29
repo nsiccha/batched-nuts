@@ -77,12 +77,7 @@ class FixedWindows:
 
 @dataclass(frozen=True)
 class AdaptiveWindows:
-    """End metric fitting when consecutive disjoint windows agree on diagonal shape.
-
-    With pooled=True, all chains share their metric windows: a window closes once every
-    chain has spent its budget, and the diagonal and the stability test use the chains'
-    within-chain moments pooled together. The final step-size window stays per chain.
-    """
+    """End metric fitting when consecutive disjoint windows agree on diagonal shape."""
 
     first_window: int = 1000
     growth: int = 2
@@ -92,13 +87,10 @@ class AdaptiveWindows:
     clock: str = "gradients"
     final_clock: str | None = "transitions"
     evidence: str | None = None
-    pooled: bool = False
 
     def __post_init__(self):
         _validate_clocks(self.clock, self.final_clock)
         _choice("evidence", self.evidence, (None, *SOURCES))
-        if not isinstance(self.pooled, bool):
-            raise TypeError("pooled must be a boolean.")
         _positive(self.first_window, "first_window")
         _positive(self.final_window, "final_window")
         _positive(self.growth, "growth")
@@ -112,6 +104,35 @@ class AdaptiveWindows:
             index(self.first_window) * index(self.growth) ** i
             for i in range(self.max_windows)
         ) + (index(self.final_window),)
+
+
+@dataclass(frozen=True)
+class PooledStreaming:
+    """Adapt one diagonal metric and one step size for all chains, online, and start every
+    chain sampling in the round in which both estimates have stopped changing.
+
+    Every round, the trajectories that end in any chain update moments of positions and
+    gradients pooled about the common mean, and an estimate of the step size at which mean
+    acceptance meets the target; each chain installs the current estimates when its own
+    trajectory ends. Warmup stops in the first round in which each estimate has stayed
+    within a factor `tolerance` of its own lagged value while its evidence at least
+    doubled, and its two standard errors (chains as independent clusters) are within
+    that factor: for the metric, its coordinate scales (the change up to a common
+    factor); and the step size. `jitter` > 0 gives each warmup trajectory its own
+    log-normal step size about the shared estimate.
+    """
+
+    tolerance: float = 1.1
+    jitter: float = 0.0
+
+    def __post_init__(self):
+        if not isfinite(self.tolerance) or self.tolerance <= 1:
+            raise ValueError("tolerance must be finite and greater than one.")
+        if not isfinite(self.jitter) or self.jitter < 0:
+            raise ValueError("jitter must be finite and nonnegative.")
+
+    def lengths(self):
+        return (1,)  # one warmup phase, without a budget
 
 
 def _validate_clocks(clock, final_clock):

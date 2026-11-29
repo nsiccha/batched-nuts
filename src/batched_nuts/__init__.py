@@ -9,6 +9,7 @@ from batched_nuts.policy import (
     AdaptiveWindows,
     DiagonalAdaptation,
     FixedWindows,
+    PooledStreaming,
     StructuredAdaptation,
 )
 from batched_nuts.stream import (
@@ -39,6 +40,7 @@ __all__ = [
     "Jobs",
     "LoweredStream",
     "MetricFactor",
+    "PooledStreaming",
     "StructuredAdaptation",
     "WarmupEvent",
     "WarmupResult",

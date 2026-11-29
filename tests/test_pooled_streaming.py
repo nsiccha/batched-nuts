@@ -1,0 +1,320 @@
+"""PooledStreaming: one online metric and step size for all chains, no windows."""
+
+from functools import partial
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from batched_nuts import (
+    Branch,
+    Branching,
+    DiagonalAdaptation,
+    Jobs,
+    MetricFactor,
+    PooledStreaming,
+    StructuredAdaptation,
+    lower_sample_batches,
+    sample,
+    sample_batches,
+    warmup,
+)
+from batched_nuts.warmup import (
+    _initial,
+    _own_sums,
+    _pool_stream,
+    _standard_error,
+    _start_stream,
+)
+
+SCALES = np.exp(np.linspace(np.log(0.2), np.log(3.0), 6))
+
+
+def gaussian(q):
+    return -0.5 * jnp.sum((q / SCALES) ** 2)
+
+
+def jobs_for(n, seed=5, spread=1.0):
+    """Starts drawn near the target, as an initializer hands them off."""
+    key, start, noise = jax.random.split(jax.random.key(seed), 3)
+    position = spread * SCALES * np.asarray(jax.random.normal(start, (n, SCALES.size)))
+    off = np.exp(np.asarray(jax.random.normal(noise, (SCALES.size,))))
+    return Jobs(
+        jax.random.split(key, n),
+        position,
+        np.full(n, 0.1),
+        np.broadcast_to(SCALES**2 * off, (n, SCALES.size)).copy(),
+    )
+
+
+def test_schedule_validation():
+    assert PooledStreaming().lengths() == (1,)
+    for bad in (dict(tolerance=1.0), dict(tolerance=np.inf), dict(jitter=-0.1)):
+        with pytest.raises(ValueError):
+            PooledStreaming(**bad)
+
+
+def test_chains_share_one_metric_and_step_size_that_fit_the_target():
+    n = 32
+    fit = warmup(gaussian, jobs_for(n), schedule=PooledStreaming(), max_depth=6)
+    metric = np.asarray(fit.jobs.inverse_mass)
+    np.testing.assert_array_equal(metric, np.broadcast_to(metric[0], metric.shape))
+    np.testing.assert_array_equal(fit.jobs.step_size, fit.jobs.step_size[0])
+    shape = 0.5 * (np.log(metric[0]) - 2 * np.log(SCALES))
+    assert shape.max() - shape.min() < 0.2  # coordinate scales up to a common factor
+    # Every chain stops in the same round, so every chain spent the same gradients.
+    spent = fit.num_evaluations.sum(axis=1)
+    assert fit.num_evaluations.shape == (n, 1) and (spent == spent[0]).all()
+    assert spent[0] < 1000  # far less than one per-chain AdaptiveWindows window
+    draws = sample(gaussian, fit.jobs, 200, max_depth=6)
+    assert abs(draws.acceptance_rate.mean() - 0.8) < 0.08
+
+
+def test_every_chain_starts_sampling_in_the_round_warmup_stops():
+    """The stream's draws are those of sample() from warmup()'s frozen jobs, and each
+    chain's first draw completes one trajectory after the common freeze round."""
+    n = 12
+    jobs = jobs_for(n, seed=8)
+    options = dict(schedule=PooledStreaming(), max_depth=6)
+    fit = warmup(gaussian, jobs, **options)
+    freeze = int(fit.num_evaluations[0, 0])
+    reference = sample(gaussian, fit.jobs, 300, max_depth=6)
+    ends = freeze + reference.num_integration_steps.cumsum(axis=1)
+    events = []
+    seen = np.zeros(n, int)
+    for batch in sample_batches(
+        gaussian, jobs, on_warmup=events.extend, max_rounds=freeze + 400,
+        rounds_per_batch=97, buffer_size=48, **options,
+    ):  # fmt: skip
+        r = batch.records
+        np.testing.assert_allclose(
+            r.position, reference.position[r.job, r.draw], atol=1e-11
+        )
+        np.testing.assert_array_equal(batch.completion_rounds, ends[r.job, r.draw])
+        seen += np.bincount(r.job, minlength=n)
+    assert (seen > 0).all()
+    frozen = [e for e in events if e.frozen]
+    assert sorted(e.job for e in frozen) == list(range(n))
+    assert {e.round for e in frozen} == {freeze}
+    assert all(e.stable and e.stability_range < np.log(1.1) for e in frozen)
+    assert {e.evidence_source for e in frozen} == {"nuts"}
+    assert not any(e.window_closed and not e.frozen for e in events)
+
+
+def batched_stream_state(n, d, metric, step):
+    position = jnp.zeros((n, d))
+    stats = jax.vmap(
+        partial(_initial, n_windows=1, policy=DiagonalAdaptation(), streaming=True)
+    )(position, position, jnp.asarray(step), jnp.asarray(metric))
+    return _start_stream(stats, jnp.ones(n, bool))
+
+
+def test_pooled_moments_forgetting_and_step_estimate():
+    """Two rounds of totals give the pooled moments about the common mean, with the
+    first round's weight scaled by (first clock / second clock), and the step size at
+    which the reported acceptance would meet the target."""
+    n, d = 3, 2
+    rng = np.random.default_rng(1)
+    metric = np.exp(rng.normal(size=(n, d)))
+    step = np.array([0.1, 0.2, 0.4])
+    stats = batched_stream_state(n, d, metric, step)
+    fit = jax.tree.map(lambda x: x[0], stats.fit)  # every lane holds the same values
+    np.testing.assert_allclose(fit.prior, np.log(metric).mean(axis=0))
+    np.testing.assert_allclose(fit.log_step, np.log(step).mean())
+    target, policy = 0.8, DiagonalAdaptation(estimator="position", shrinkage=0.0)
+    rounds = []
+    for count in (4, 6):
+        mean = rng.normal(size=(count, 2 * d))
+        var = rng.uniform(0.5, 2.0, size=(count, 2 * d))
+        steps = rng.uniform(0.1, 0.5, count)
+        accept = rng.uniform(0.3, 1.0, count)
+        rounds.append((mean, var, steps, accept))
+        shift = mean - np.asarray(fit.moments.mean)
+        implied = (1 - accept) / ((1 - target) * steps**2)
+        totals = tuple(
+            jnp.asarray(x)
+            for x in (
+                float(count),
+                shift.sum(0),
+                (var + shift**2).sum(0),
+                float(count),
+                implied.sum(),
+            )
+        )
+        fit, held, *_ = _pool_stream(fit, totals, policy, 1.1)
+        assert not held  # a first estimate, and one whose evidence has not doubled
+    weight = np.r_[np.full(4, 4 / 10), np.ones(6)]
+    mean = np.concatenate([r[0] for r in rounds])
+    var = np.concatenate([r[1] for r in rounds])
+    pooled_mean = (weight[:, None] * mean).sum(0) / weight.sum()
+    pooled_var = (weight[:, None] * (var + (mean - pooled_mean) ** 2)).sum(0) / weight.sum()
+    np.testing.assert_allclose(fit.moments.mean, pooled_mean)
+    np.testing.assert_allclose(fit.moments.var, pooled_var)
+    np.testing.assert_allclose(fit.weight, weight.sum())
+    np.testing.assert_allclose(fit.log_metric, np.log(pooled_var[:d]))
+    steps = np.concatenate([r[2] for r in rounds])
+    accept = np.concatenate([r[3] for r in rounds])
+    implied = (1 - accept) / ((1 - target) * steps**2)
+    expected = (weight * implied).sum() / weight.sum()
+    np.testing.assert_allclose(fit.inverse_step, expected)
+    np.testing.assert_allclose(fit.log_step, -0.5 * np.log(expected))
+
+
+def test_settling_needs_the_evidence_to_double_without_a_large_change():
+    n, d = 2, 2
+    stats = batched_stream_state(n, d, np.ones((n, d)), np.full(n, 0.5))
+    fit = jax.tree.map(lambda x: x[0], stats.fit)
+    policy = DiagonalAdaptation()
+    # Identical evidence every round: the estimates never change after the first.
+    one = (1.0, jnp.zeros(2 * d), jnp.ones(2 * d), 1.0, jnp.asarray(1 / 0.5**2))
+    results = []
+    for _ in range(6):
+        fit, held, change, keep, _ = _pool_stream(fit, one, policy, 1.1)
+        results.append((float(fit.count), bool(held), float(change)))
+        assert float(keep) == (float(fit.count) - 1) / float(fit.count)
+    # The first estimate starts the clock at 1; it settles once the clock reaches 2.
+    assert [r[1] for r in results] == [False, True, True, True, True, True]
+    assert all(r[2] < 1e-12 for r in results)
+    # A round that moves the estimates restarts the count from its own clock.
+    # One coordinate only: a change of every scale by one factor goes to the step size.
+    squares = jnp.ones(2 * d).at[0].set(100.0)
+    shifted = (1.0, jnp.zeros(2 * d), squares, 1.0, jnp.asarray(4.0))
+    fit, held, change, *_ = _pool_stream(fit, shifted, policy, 1.1)
+    assert not held and change > np.log(1.1)
+    assert float(fit.metric_since) == float(fit.count) == 7.0
+    # No new evidence: nothing changes, including the decision.
+    empty = (0.0, jnp.zeros(2 * d), jnp.zeros(2 * d), 0.0, jnp.asarray(0.0))
+    again, held, _, keep, step_keep = _pool_stream(fit, empty, policy, 1.1)
+    assert not held and float(keep) == float(step_keep) == 1.0
+    for a, b in zip(jax.tree.leaves(again), jax.tree.leaves(fit), strict=True):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_standard_errors_treat_chains_as_clusters():
+    """The pooled ratio sum(U_i) / sum(W_i) over chains i, with its cluster-robust error."""
+    n, d = 5, 3
+    rng = np.random.default_rng(4)
+    stats = batched_stream_state(n, d, np.ones((n, d)), np.full(n, 0.5))
+    weight = rng.uniform(1, 4, n)
+    spread = rng.uniform(0.5, 2, (n, 2 * d)) * weight[:, None]
+    reports = rng.uniform(1, 3, n)
+    steps = rng.uniform(2, 6, n) * reports
+    weight[4] = reports[4] = 0.0  # a chain without evidence is not a cluster
+    spread[4] = steps[4] = 0.0
+    fit = stats.fit._replace(
+        own_weight=jnp.asarray(weight),
+        own_spread=jnp.asarray(spread),
+        own_reports=jnp.asarray(reports),
+        own_steps=jnp.asarray(steps),
+    )
+    sums = jax.tree.map(lambda x: x.sum(axis=0), jax.vmap(_own_sums)(fit))
+
+    def relative(u, w):
+        k = 4  # contributing chains
+        ratio = u.sum(0) / w.sum()
+        residual = ((u - w.reshape((-1,) + (1,) * (u.ndim - 1)) * ratio) ** 2).sum(0)
+        return np.sqrt(k / (k - 1) * residual) / w.sum() / ratio
+
+    position, score = np.split(relative(spread, weight), 2)
+    step = 0.5 * relative(steps, reports)
+    for estimator, scale in (
+        ("position", 0.5 * position),
+        ("position_score", 0.25 * np.sqrt(position**2 + score**2)),
+        ("fixed", np.zeros(d)),
+    ):
+        expected = max(step, scale.max())
+        policy = DiagonalAdaptation(estimator=estimator)
+        np.testing.assert_allclose(_standard_error(sums, policy), expected, rtol=1e-12)
+    # One contributing chain gives no error estimate, and so no decision.
+    single = jax.tree.map(lambda x: x.at[1:].set(0), fit)
+    sums = jax.tree.map(lambda x: x.sum(axis=0), jax.vmap(_own_sums)(single))
+    assert not np.isfinite(_standard_error(sums, DiagonalAdaptation()))
+
+
+def test_jitter_and_symmetric_acceptance_freeze_one_shared_step():
+    n = 16
+    for options in (dict(jitter=0.3), dict(tolerance=1.2)):
+        acceptance = "symmetric" if "tolerance" in options else "mean"
+        fit = warmup(
+            gaussian,
+            jobs_for(n, seed=3),
+            schedule=PooledStreaming(**options),
+            acceptance=acceptance,
+            max_depth=6,
+        )
+        np.testing.assert_array_equal(fit.jobs.step_size, fit.jobs.step_size[0])
+        assert np.isfinite(fit.jobs.step_size[0]) and fit.jobs.step_size[0] > 0.1
+
+
+def test_stream_branches_children_from_frozen_chains_and_lowers():
+    n = 4
+    jobs = jobs_for(n, seed=3)
+
+    def choose(batch, parents, room):
+        ready = [p for p in parents if p.draw_round is not None]
+        return [Branch(p.job, p.draw_round) for p in ready[:room]] if ready else []
+
+    policy = Branching(jax.random.key(8), ready_target=2, max_chains=n + 2, choose=choose)
+    children, draws = [], 0
+    options = dict(schedule=PooledStreaming(), max_depth=5)
+    for batch in sample_batches(
+        gaussian, jobs, branching=policy, max_rounds=1500, rounds_per_batch=100,
+        **options,
+    ):  # fmt: skip
+        children.extend(batch.branches)
+        draws += len(batch.records.job)
+        assert np.isfinite(batch.records.position).all()
+    assert len(children) == 2 and draws > 0
+    plans = lower_sample_batches(gaussian, jobs, **options)
+    assert plans.round.compile() is not None
+
+
+@pytest.mark.parametrize(
+    "change, message",
+    [
+        (dict(dataset=np.array([0, 0, 1, 1])), "share one dataset"),
+        (dict(num_lanes=2), "every chain to run at once"),
+        (dict(diagonal=DiagonalAdaptation(memory="overlapping")), "memory"),
+        (dict(diagonal=DiagonalAdaptation(update_interval=5)), "update_interval"),
+        (dict(diagonal=DiagonalAdaptation(include_initial=True)), "include_initial"),
+        (dict(structured=StructuredAdaptation()), "diagonal metric"),
+        (dict(factor=True), "diagonal metric"),
+        (dict(acceptance="late_symmetric"), "no final window"),
+        (dict(restart_dual=False), "dual averaging"),
+    ],
+)
+def test_validation(change, message):
+    n = 4
+    jobs = jobs_for(n)
+    options = dict(schedule=PooledStreaming())
+    density = gaussian
+    if "dataset" in change:
+        jobs = jobs._replace(dataset=change.pop("dataset"))
+        options["data"] = np.zeros((2, 1))
+
+        def density(q, _):
+            return gaussian(q)
+
+    if change.pop("factor", False):
+        jobs = jobs._replace(
+            inverse_mass=MetricFactor.from_low_rank(
+                np.ones((n, 6)), np.zeros((n, 6, 1)), np.ones((n, 1, 1))
+            )
+        )
+    options.update(change)
+    with pytest.raises(ValueError, match=message):
+        warmup(density, jobs, **options)
+
+
+def test_stream_refuses_window_evidence():
+    with pytest.raises(ValueError, match="no metric windows"):
+        next(
+            sample_batches(
+                gaussian,
+                jobs_for(4),
+                schedule=PooledStreaming(),
+                on_warmup=lambda events: None,
+                include_window_evidence=True,
+            )
+        )

@@ -170,7 +170,7 @@ fit = batched_nuts.warmup(
 | `memory`, `switch_interval` | `"window"` clears the observations at each switch. `"cumulative"` keeps them. `"overlapping"` collects a second estimate in parallel, promotes it at a switch and starts a new background estimate. Switch at metric-window boundaries (default) or after an integer count in `switch_clock`, which defaults to the metric-window clock. |
 | `update_interval` | Install the estimate at each metric-window boundary (default), or additionally after a positive count of transitions or gradients in `update_clock`. A value of 1 with the default transition clock applies the diagonal to the next trajectory. Updates always wait for a complete trajectory. |
 | `variance`, `shrinkage` | `"population"` computes centered, weighted population variance. `"pre_update"` measures deviations from the previous running mean as in nutpie, adding within-trajectory variance for NUTS weights. `shrinkage` is the prior weight on the installed log diagonal at each fit (default 3, zero for a full update). The data weight counts trajectories, or individual eligible leaves for the leaf source. Unidentified coordinates keep their previous values. |
-| `schedule` | `FixedWindows(metric_windows=(...), final_window=..., clock=...)` specifies the lengths in `"transitions"` or `"gradients"`. `AdaptiveWindows(...)` tests evidence at growing per-chain window boundaries. Both schedules accept a separate `final_clock` for the step-size-only window. |
+| `schedule` | `FixedWindows(metric_windows=(...), final_window=..., clock=...)` specifies the lengths in `"transitions"` or `"gradients"`. `AdaptiveWindows(...)` tests evidence at growing per-chain window boundaries. Both schedules accept a separate `final_clock` for the step-size-only window. `PooledStreaming(...)` shares one online warmup among all chains (below). |
 | `acceptance`, `restart_dual` | Dual averaging can use mean acceptance, symmetric acceptance over the leapfrog steps, or symmetric acceptance only during final calibration (`"mean"`, `"symmetric"`, `"late_symmetric"`). `restart_dual=True` restarts the step-size controller at each metric-window boundary. |
 
 The adaptive test estimates a fresh diagonal in each of two consecutive, disjoint windows.
@@ -183,46 +183,65 @@ test a different source from the fitted metric. On exhaustion of `max_windows` w
 raises an error identifying the affected jobs. Unused metric windows have zero counts.
 The last column always records final step-size calibration.
 
-### Pooled metric windows
+### Pooled streaming warmup
 
-When every chain targets the same posterior, the chains can share their metric
-windows. Set `AdaptiveWindows(pooled=True)`:
+When every chain targets the same posterior and starts near it, for example from
+draws of a fitted initializer, the chains can share one warmup. Set
+`PooledStreaming()`:
 
 ```python
-schedule = batched_nuts.AdaptiveWindows(pooled=True)
+schedule = batched_nuts.PooledStreaming()
 fit = batched_nuts.warmup(logdensity, jobs, data=obs, schedule=schedule)
 ```
 
-Each chain counts its own gradients in the current window as usual. A chain that
-has spent the window's budget keeps sampling and adding evidence to its window.
-The window closes for all chains in the round in which every chain still fitting
-has spent the budget. Each chain fits its own diagonal to the window, from its
-position and gradient variances about its own window mean, and the pooled log
-diagonal is the per-coordinate median of the chains' fits. Spread between chains
-does not enter it, and a minority of chains stuck in a bad region cannot move it.
-The stability test compares this pooled diagonal with the previous window's, with
-the usual `tolerance` and `max_windows`; the installed diagonal is shrunk toward
-the chains' previous metric by the total trajectory count. Each chain installs the
-pooled diagonal and moves to the next window when a later trajectory ends, so a
-metric never changes inside a trajectory. Exhausting `max_windows` fails every chain. After the pooled
-test passes, each chain runs the final step-size window on its own clock and
-freezes on its own; dual averaging remains per chain throughout.
+There are no windows. In every round, each trajectory that ends in any chain adds
+its evidence (by default its NUTS-weighted position and gradient moments) to one set
+of moments pooled about the common mean of all chains. The diagonal is fitted from
+these moments with the diagonal policy's estimator and shrinkage. The same
+trajectories update one shared step size: each reports the step size it used and
+its acceptance statistic. The estimate is the step size at which mean acceptance
+would meet `target_acceptance` if `1 - acceptance` grows with the square of the step
+size, as it does for small leapfrog steps; at that step size it holds whatever the
+exponent. Older evidence is down-weighted as more arrives: at any moment, the first
+half of the evidence carries a quarter of the weight. Each chain installs the current
+estimates when its own trajectory ends, so a metric never changes inside a
+trajectory.
 
-Pooled windows freeze every chain together, including chains that have not yet
-reached the bulk of the posterior: unlike per-chain windows, a chain whose own
-diagonal is still changing does not hold itself back. Use them for chains that
-start near the posterior, for example from draws of a fitted initializer, and
-check R-hat across chains. From dispersed starts on a hierarchical model, chains
-still stuck in a funnel neck freeze with the others and their draws bias the
-pooled estimates until they mix.
+Warmup stops in the first round in which both estimates have settled. Each must have
+stayed within a factor `tolerance` (default 1.1) of its own lagged value while its
+evidence at least doubled, and two standard errors of each must lie within that
+factor. For the metric the factor applies to the coordinate scales, the change up
+to a common factor, which the step size absorbs. The standard errors treat the
+chains as independent replicates: each chain keeps its own share of the pooled
+sums, so the errors include each chain's autocorrelation and grow when chains
+disagree. Early on, an estimate can barely change while still resting on a few
+trajectories per chain; its standard error keeps warmup going. In that round every
+chain installs the final estimates and starts its first sampling transition from
+its current state, abandoning a warmup trajectory still in progress. All chains
+therefore start sampling in the same round, and `warmup` returns one step size and
+one inverse mass for every job. Warmup has no length limit: if the estimates never
+settle, it keeps going. In `sample_batches`, `max_rounds` or closing the iterator
+ends it; `warmup` does not return.
 
-Pooling requires one shared dataset (omit `Jobs.dataset`, or give every job the
-same index), every chain running from the start (`warmup` needs `num_lanes` at
-least the number of jobs), and the diagonal policy's default window memory,
-updates and switches. Structured factors are not pooled. Branching is allowed:
-children start frozen. In `on_warmup` events a pooled window closes for each chain
-at its install round; `stable` and `stability_range` give the pooled comparison,
-while `WindowEvidence` remains the chain's own window.
+`jitter` (default 0) gives each warmup trajectory its own log-normal step size about
+the shared estimate, with that standard deviation in the log step size. The estimate
+attributes each acceptance statistic to the step size that produced it. Sampling
+uses the shared estimate without jitter.
+
+Use it only for chains that start in one region. Pooled estimates assume that every
+chain's evidence describes the same distribution. From dispersed starts on a
+hierarchical model that is false: chains still stuck in a funnel neck add their
+evidence to the pool, and they freeze with the others. Check R-hat across chains.
+
+The schedule requires one shared dataset (omit `Jobs.dataset`, or give every job the
+same index), and every chain must run from the start (`warmup` needs `num_lanes` at
+least the number of jobs). It needs a diagonal metric, the diagonal policy's default
+memory, intervals, clocks, variance and `include_initial`, and `"mean"` or
+`"symmetric"` acceptance. In `on_warmup` events, every chain reports `frozen` in the
+round warmup stopped. Its `stable` and `stability_range` give the pooled test: the
+larger of the changes and of two standard errors, compared with `log(tolerance)`.
+There are no window
+closures and no window evidence. Branching is allowed: children start frozen.
 
 ## Correlated metrics
 

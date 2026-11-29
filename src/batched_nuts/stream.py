@@ -22,11 +22,10 @@ from batched_nuts.nuts import (
     _prepare_queue,
     _write_records,
 )
-from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation
+from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation, PooledStreaming
 from batched_nuts.warmup import (
     _compiled_warmup,
     _initial,
-    _pool_windows,
     _prepare_warmup,
     _StepEvents,
     _warm_step,
@@ -153,8 +152,6 @@ def _mixed_loop(
                 axis_name="lanes",
             )(chains, state.lanes, stats, keys)
             chains, lanes, stats, records, done = result[:5]
-            if getattr(schedule, "pooled", False):
-                stats = _pool_windows(stats, policy, schedule)
             events = result[5] if observe else None
             state = state._replace(
                 lanes=lanes,
@@ -171,6 +168,7 @@ def _mixed_loop(
             diagonal_monitor = isinstance(schedule, AdaptiveWindows) and isinstance(
                 policy, DiagonalAdaptation
             )
+            streaming = isinstance(schedule, PooledStreaming)
             clear = jnp.zeros_like(stats.failed)
             zero = jnp.zeros_like(stats.phase)
             initial = _StepEvents(
@@ -181,7 +179,7 @@ def _mixed_loop(
                 zero,
                 zero,
                 clear,
-                jnp.zeros_like(stats.step) if diagonal_monitor else None,
+                jnp.zeros_like(stats.step) if diagonal_monitor or streaming else None,
                 stats.fit.window if diagonal_monitor and window_evidence else None,
             )
 
@@ -238,7 +236,12 @@ def _deliver_events(
     info = jax.device_get(events._replace(evidence=None))
     jobs = np.flatnonzero(info.closed | info.divergent)
     adaptive = isinstance(schedule, AdaptiveWindows)
-    source = (schedule.evidence or policy.evidence) if info.span is not None else None
+    streaming = isinstance(schedule, PooledStreaming)
+    source = (
+        (getattr(schedule, "evidence", None) or policy.evidence)
+        if info.span is not None
+        else None
+    )
     for start in range(0, len(jobs), 64):
         group = jobs[start : start + 64]
         fitting = info.closed[group] & (info.phase[group] < last)
@@ -246,7 +249,10 @@ def _deliver_events(
         batch = []
         for job, fit in zip(group, fitting, strict=True):
             phase = int(info.phase[job])
-            compared = adaptive and fit and phase > 0
+            # A PooledStreaming freeze reports the pooled test that ended warmup.
+            compared = (adaptive and fit and phase > 0) or (
+                streaming and bool(info.closed[job])
+            )
             batch.append(
                 WarmupEvent(
                     job=int(job),
@@ -261,7 +267,7 @@ def _deliver_events(
                     num_divergences=int(info.divergences[job]),
                     stable=bool(info.stable[job]) if compared else None,
                     stability_range=float(info.span[job]) if source and compared else None,
-                    evidence_source=source if fit else None,
+                    evidence_source=source if fit or (streaming and compared) else None,
                     evidence_requested=window_evidence,
                     evidence=evidence.get(job),
                 )
@@ -423,6 +429,8 @@ def _prepare_stream(
         raise TypeError("include_window_evidence must be a boolean.")
     if include_window_evidence and on_warmup is None:
         raise ValueError("include_window_evidence requires an on_warmup callback.")
+    if include_window_evidence and isinstance(schedule, PooledStreaming):
+        raise ValueError("PooledStreaming has no metric windows to report evidence from.")
     max_depth = index(max_depth)
     if not 1 <= max_depth <= 30:
         raise ValueError("max_depth must be between 1 and 30.")
@@ -482,7 +490,7 @@ def _prepare_stream(
                     _initial,
                     n_windows=len(lengths),
                     policy=policy,
-                    pooled=getattr(schedule, "pooled", False),
+                    streaming=isinstance(schedule, PooledStreaming),
                 )
             )(
                 state.lanes.proposal.position,
