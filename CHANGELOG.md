@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.16
+
+Removed `hierarchical_start`, `HierarchicalStart`, `GroupedDensity` and `GroupFactor`
+(added in 0.1.8 and 0.1.9). They fitted the population by Laplace's formula and a
+damped Newton method, which takes Hessians of a marginal that already contains each
+group's Hessian, so derivatives of the log density above first order. The package
+now uses first derivatives only. Supply starting positions in `Jobs`.
+
 ## 0.1.15
 
 Densities can take a chart as runtime data: `Jobs.chart` gives each chain one, and
