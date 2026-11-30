@@ -24,6 +24,9 @@ def test_refill_budgets_metric_and_sampling_keys():
     for field in full._fields[1:]:
         np.testing.assert_array_equal(getattr(queued, field), getattr(full, field))
     for name in Jobs._fields:
+        if getattr(full.jobs, name) is None:  # an optional field these jobs leave out
+            assert getattr(queued.jobs, name) is None
+            continue
         np.testing.assert_allclose(getattr(queued.jobs, name), getattr(full.jobs, name))
     expected = jax.vmap(jax.random.split)(jobs.key)[:, 1]
     np.testing.assert_array_equal(full.jobs.key, jax.random.key_data(expected))

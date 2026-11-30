@@ -101,6 +101,9 @@ def test_branched_chains_read_the_shared_dataset(schedule):
         )
     for result in controls[1:]:
         for actual, expected in zip(result, controls[0], strict=True):
+            if expected is None:  # an optional field (Record.chart) these jobs leave out
+                assert actual is None
+                continue
             np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
 
 

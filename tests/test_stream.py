@@ -152,7 +152,7 @@ def test_unstable_job_is_reported_once_while_healthy_job_keeps_sampling():
     assert all(e.round <= failure.round for e in events if e.job == 1)
     assert report.num_rounds < 400
     assert any(len(b.records.job) for b in mixed if b.num_rounds > report.num_rounds)
-    one = Jobs(*(field[:1] for field in jobs))
+    one = jax.tree.map(lambda field: field[:1], jobs)
     healthy = list(
         sample_batches(scaled_density, one, data=jnp.ones(1), max_rounds=400, **options)
     )

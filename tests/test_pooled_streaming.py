@@ -24,6 +24,7 @@ from batched_nuts.warmup import (
     _initial,
     _own_sums,
     _pool_stream,
+    _progress,
     _standard_error,
     _start_stream,
 )
@@ -50,7 +51,13 @@ def jobs_for(n, seed=5, spread=1.0):
 
 def test_schedule_validation():
     assert PooledStreaming().lengths() == (1,)
-    for bad in (dict(tolerance=1.0), dict(tolerance=np.inf), dict(jitter=-0.1)):
+    for bad in (
+        dict(tolerance=1.0),
+        dict(tolerance=np.inf),
+        dict(jitter=-0.1),
+        dict(synchronize=-0.1),
+        dict(synchronize=np.nan),
+    ):
         with pytest.raises(ValueError):
             PooledStreaming(**bad)
 
@@ -232,9 +239,27 @@ def test_standard_errors_treat_chains_as_clusters():
     assert not np.isfinite(_standard_error(sums, DiagonalAdaptation()))
 
 
+def test_progress_standardizes_completed_transitions_over_warming_lanes():
+    progress = jax.vmap(_progress, axis_name="lanes")
+    completed = jnp.array([10.0, 12, 14, 16, 100])
+    warming = jnp.array([True, True, True, True, False])
+    z = progress(completed, warming)
+    deviation = completed[:4] - 13
+    np.testing.assert_allclose(z[:4], deviation / np.sqrt(np.mean(deviation**2)), rtol=1e-6)
+    assert z[4] == 2  # not in the mean or spread; clipped, and its step is never used
+    lopsided = progress(jnp.array([0.0, 0, 0, 0, 0, 0, 0, 0, 0, 9]), jnp.ones(10, bool))
+    assert lopsided[-1] == 2 and lopsided[0] == pytest.approx(-1 / 3)
+    np.testing.assert_array_equal(progress(jnp.full(4, 7.0), jnp.ones(4, bool)), 0)
+
+
 def test_jitter_and_symmetric_acceptance_freeze_one_shared_step():
     n = 16
-    for options in (dict(jitter=0.3), dict(tolerance=1.2)):
+    for options in (
+        dict(jitter=0.3),
+        dict(tolerance=1.2),
+        dict(synchronize=0.3),
+        dict(synchronize=0.3, jitter=0.3),
+    ):
         acceptance = "symmetric" if "tolerance" in options else "mean"
         fit = warmup(
             gaussian,

@@ -24,8 +24,9 @@ from batched_nuts.nuts import (
 )
 from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation, PooledStreaming
 from batched_nuts.warmup import (
+    _centering_chart,
     _compiled_warmup,
-    _initial,
+    _initial_lanes,
     _prepare_warmup,
     _StepEvents,
     _warm_step,
@@ -482,21 +483,20 @@ def _prepare_stream(
     dtype = queue.position.dtype
 
     def buffers(data, metric):
-        state, chains = _empty(width, dim, dtype, max_depth, size, data, metric)
+        state, chains = _empty(
+            width, dim, dtype, max_depth, size, data, metric, queue.chart
+        )
         stats = None
         if schedule is not None:
-            stats = jax.vmap(
-                partial(
-                    _initial,
-                    n_windows=len(lengths),
-                    policy=policy,
-                    streaming=isinstance(schedule, PooledStreaming),
-                )
-            )(
+            stats = _initial_lanes(
                 state.lanes.proposal.position,
                 state.lanes.proposal.grad,
                 chains.step_size,
                 chains.inverse_mass,
+                _centering_chart(schedule, chains),
+                n_windows=len(lengths),
+                policy=policy,
+                streaming=isinstance(schedule, PooledStreaming),
             )
         return state, chains, stats
 
@@ -716,7 +716,7 @@ def _round_batches(
             or (rounds_per_batch is not None and rounds % rounds_per_batch == 0)
         ):
             # Host arrays stay valid after the device buffer is donated to the next call.
-            records = Record(*(_host_record(x, count) for x in state.records))
+            records = jax.tree.map(partial(_host_record, count=count), state.records)
             batch = DrawBatch(
                 records, rounds, _completion_rounds(records, progress), new_failures
             )

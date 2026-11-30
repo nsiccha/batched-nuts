@@ -115,6 +115,9 @@ def test_branch_from_freeze_and_from_draw_while_incumbents_continue(monkeypatch)
         (rec, r), (control, cr) = draws(batches, job), draws(reference, job)
         np.testing.assert_array_equal(r, cr)
         for actual, expected in zip(rec, control, strict=True):
+            if expected is None:  # an optional field (Record.chart) these jobs leave out
+                assert actual is None
+                continue
             np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
     for origin in origins:
         rec, r = draws(reference, origin.parent)

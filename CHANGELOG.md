@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.1.15
+
+Densities can take a chart as runtime data: `Jobs.chart` gives each chain one, and
+the density is called as `logdensity(position, chart)`, or `logdensity(position,
+chart, data)` with data. Records of `sample_batches` then carry `records.chart`.
+`Jobs` and `Record` gain the field `chart`, `None` by default; code that iterates over
+their fields should skip it, as it would an absent `Jobs.dataset`.
+
+`PooledStreaming(centering=Centering(groups, prior))` learns the partial centering of
+location-scale effects online from all chains. In chart `c` an effect coordinate is
+`c * mu + z * exp(c * log_scale)`, with `prior(position) -> (mu, log_scale)` read from
+the population coordinates. The target chart is the moment initializer's: the share of
+the effect's spread its data explain, at a prior scale 3.29 standard deviations of
+the log scale below its mean, with the data's precision estimated from the mean
+squared score of the noncentered effect. Chains move to the pooled chart at their
+trajectory ends without a density evaluation, the pooled metric moves with it, and
+warmup returns the frozen chart in `jobs.chart`.
+
+`PooledStreaming` installs lane 0's pooled step size, metric and chart in every lane,
+and every lane follows lane 0's stopping decision. On some CPUs the lanes rounded the
+shared estimates differently in the last bit, so the frozen step sizes of 0.1.13 could
+differ by one ulp between chains. Without a chart, `PooledStreaming` still takes the
+trajectories of 0.1.14, but its floating-point results can differ in the last bits,
+even where the lanes agreed. On one CPU checked, the frozen step size moved by one ulp
+and the metric by at most 1e-15 relative, with the same freeze round and the same tree
+depth, step count and divergence flag for every draw. The default schedule's output is
+unchanged.
+
+## 0.1.14
+
+`PooledStreaming(synchronize=...)` gives warmup trajectories of chains that have
+completed more warmup transitions than the others smaller step sizes: the shared
+step size times `exp(-synchronize * z)`, with `z` the chain's completed-transition
+count standardized over the warming chains and clipped to [-2, 2]. It defaults to 0,
+which leaves the output unchanged.
+
 ## 0.1.13
 
 `PooledStreaming()` shares one warmup among all chains on one dataset, for

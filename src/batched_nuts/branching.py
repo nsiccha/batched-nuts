@@ -162,7 +162,7 @@ class _Branches:
         discard = self.settling[records.job]
         if np.any(discard):
             keep = records.draw >= discard
-            records = type(records)(*(x[keep] for x in records))
+            records = jax.tree.map(lambda x: x[keep], records)
             records = records._replace(
                 draw=records.draw - discard[keep].astype(records.draw.dtype)
             )

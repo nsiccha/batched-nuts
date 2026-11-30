@@ -177,6 +177,15 @@ class StreamFit(NamedTuple):
     own_spread: Any  # its weighted contributions to the pooled position, gradient variances
     own_reports: Any  # its trajectory ends after forgetting
     own_steps: Any  # its weighted contributions to inverse_step
+    # With a Centering, per effect (groups.shape), on the step-size clock; else None.
+    chart: Any = None  # this lane's chart
+    centering: Any = None  # the pooled chart to install
+    centering_lag: Any = None
+    location: Any = None  # pooled mean of the effects' prior locations
+    score_sq: Any = None  # pooled mean square of the noncentered effects' scores
+    scale_sq: Any = None  # pooled mean of the squared prior scales
+    log_scale: Any = None  # pooled mean of the log prior scales
+    log_scale_sq: Any = None  # pooled mean of their squares
 
 
 # Weights of pooled evidence grow as (evidence clock)**_FORGETTING, so the estimate at
@@ -206,6 +215,7 @@ def _initial(
     include_initial=False,
     policy=None,
     streaming=False,
+    chart=None,
 ):
     zero = jnp.int32(0)
     if isinstance(policy, StructuredAdaptation):
@@ -235,6 +245,18 @@ def _initial(
             none,
             none,
         )
+        if chart is not None:  # PooledStreaming with a Centering
+            empty = jnp.zeros_like(chart)
+            fit = fit._replace(
+                chart=chart,
+                centering=chart,
+                centering_lag=chart,
+                location=empty,
+                score_sq=empty,
+                scale_sq=empty,
+                log_scale=empty,
+                log_scale_sq=empty,
+            )
     else:
         point = _point(position, grad)
         tree = TreeEvidence(point, point, Indices(zero, zero, zero, zero))
@@ -252,6 +274,20 @@ def _initial(
     return Adaptation(
         step, metric, _start_dual(step), 0 * step, fit, zero, False, counts, counts, counts
     )
+
+
+def _initial_lanes(position, grad, step, metric, chart=None, **options):
+    """`_initial` for every lane; `chart` holds the lanes' charts with a Centering."""
+    if chart is None:
+        return jax.vmap(partial(_initial, **options))(position, grad, step, metric)
+    return jax.vmap(lambda *args: _initial(*args[:4], chart=args[4], **options))(
+        position, grad, step, metric, chart
+    )
+
+
+def _centering_chart(schedule, chains):
+    """The lanes' charts when the schedule learns a centering, else None."""
+    return chains.chart if getattr(schedule, "centering", None) is not None else None
 
 
 def _log_diagonal(var, estimator):
@@ -435,16 +471,18 @@ def _start_stream(stats, take):
 
     prior, log_step = mean(fit.prior), mean(fit.log_step)
     center = mean(fit.moments.mean)
-    return stats._replace(
-        fit=fit._replace(
-            moments=Moments(center, jnp.zeros_like(center)),
-            prior=prior,
-            log_metric=prior,
-            metric_lag=prior,
-            log_step=log_step,
-            step_lag=log_step,
-        )
+    fit = fit._replace(
+        moments=Moments(center, jnp.zeros_like(center)),
+        prior=prior,
+        log_metric=prior,
+        metric_lag=prior,
+        log_step=log_step,
+        step_lag=log_step,
     )
+    if fit.chart is not None:
+        chart = mean(fit.chart)
+        fit = fit._replace(centering=chart, centering_lag=chart)
+    return stats._replace(fit=fit)
 
 
 def _forget(count, new):
@@ -567,6 +605,155 @@ def _standard_error(sums, policy):
     return error
 
 
+def _effect_prior(centering, position):
+    """Each effect's prior location and log scale, with the shape of its groups."""
+    shape = centering.groups.shape
+    return tuple(jnp.broadcast_to(x, shape) for x in centering.prior(position))
+
+
+def _centering_target(precision, mean_log_scale, sd_log_scale, z_low):
+    """The share of each effect's spread its data explain, `lambda s**2 / (1 + lambda
+    s**2)`, at the low prior scale `s = exp(mean_log_scale - z_low * sd_log_scale)`.
+
+    `precision` is the data's precision `lambda` on the effect in model coordinates. This
+    is the moment initializer's rule: its relative variance `v exp(-2 c l)` of the
+    effect in chart `c` is `1 / (1 + lambda exp(2 l))`.
+    """
+    low = jnp.exp(2 * (mean_log_scale - z_low * sd_log_scale))
+    return precision * low / (1 + precision * low)
+
+
+def _first_lane(tree):
+    """Lane 0's values in every lane, exactly (a psum over lanes of lane 0's alone).
+
+    Every lane computes the pooled estimates from the same sums, but on a CPU its
+    rounding can differ in the last bit (vectorized and scalar code paths), so what the
+    lanes install and decide is taken from lane 0.
+    """
+    first = jax.lax.axis_index("lanes") == 0
+
+    def take(x):
+        x = jnp.asarray(x)
+        if x.dtype == jnp.bool_:
+            return jax.lax.psum(jnp.where(first, x, False).astype(jnp.int32), "lanes") > 0
+        return jax.lax.psum(jnp.where(first, x, 0), "lanes")
+
+    return jax.tree.map(take, tree)
+
+
+def _pool_centering(centering, fit, old, proposal, chart, reports, keep, tolerance):
+    """Fold this round's trajectory ends into the pooled centering (psums over lanes).
+
+    By the Fisher identity, the mean square of the noncentered effect's score is `1 +
+    lambda E[s**2]`, with `lambda` the data's precision on the effect, whatever the chart
+    the chains run in. When the pooled chart moves, the pooled moments and metric of the
+    effect coordinates move with it, scaled at the mean prior location and log scale.
+    Returns the estimates, whether the chart stayed within the tolerance while the step
+    clock at least doubled, and its change.
+    """
+    groups = centering.groups
+    location, log_scale = _effect_prior(centering, proposal.position)
+    score = proposal.grad[groups] * jnp.exp(chart * log_scale)
+    values = (location, score**2, jnp.exp(2 * log_scale), log_scale, log_scale**2)
+    sums = jax.lax.psum(tuple(jnp.where(reports, v, 0) for v in values), "lanes")
+    some = fit.step_count > old.step_count  # a trajectory ended in this round
+    weight = jnp.where(some, fit.step_weight, 1)
+    previous = (old.location, old.score_sq, old.scale_sq, old.log_scale, old.log_scale_sq)
+    location, score_sq, scale_sq, mean_log, log_sq = (
+        jnp.where(some, (keep * old.step_weight * x + new) / weight, x)
+        for x, new in zip(previous, sums, strict=True)
+    )
+    precision = jnp.maximum(score_sq - 1, 0) / jnp.where(scale_sq > 0, scale_sq, 1)
+    spread = jnp.sqrt(jnp.maximum(log_sq - mean_log**2, 0))
+    target = _centering_target(precision, mean_log, spread, centering.z_low)
+    target = jnp.where(some & (scale_sq > 0) & jnp.isfinite(target), target, old.centering)
+    lag = jnp.where(some, old.step_count / jnp.where(some, fit.step_count, 1), 1)
+    centering_lag = lag * old.centering_lag + (1 - lag) * target
+    change = jnp.max(jnp.abs(target - centering_lag))
+    target, centering_lag, change = _first_lane((target, centering_lag, change))
+    limit = jnp.log(tolerance)
+    moved = some & ((change >= limit) | (old.step_count == 0))
+    step_since = jnp.where(moved, fit.step_count, fit.step_since)
+
+    # In chart c an effect coordinate is c mu + z s**c: moving to c' scales its spread by
+    # s**(c' - c) and its score by the inverse.
+    index, dim = groups.ravel(), proposal.position.size
+    factor = ((target - old.centering) * mean_log).ravel()  # log of s**(c' - c)
+    both = jnp.concatenate((index, index + dim))
+    rescale = jnp.exp(2 * jnp.concatenate((factor, -factor)))
+    m, c = location.ravel(), old.centering.ravel()
+    mean = fit.moments.mean
+    mean = mean.at[index].set(target.ravel() * m + (mean[index] - c * m) * jnp.exp(factor))
+    mean = mean.at[index + dim].multiply(jnp.exp(-factor))
+    fit = fit._replace(
+        moments=Moments(mean, fit.moments.var.at[both].multiply(rescale)),
+        prior=fit.prior.at[index].add(2 * factor),
+        log_metric=fit.log_metric.at[index].add(2 * factor),
+        metric_lag=fit.metric_lag.at[index].add(2 * factor),
+        own_spread=fit.own_spread.at[both].multiply(rescale),
+        centering=target,
+        centering_lag=centering_lag,
+        location=location,
+        score_sq=score_sq,
+        scale_sq=scale_sq,
+        log_scale=mean_log,
+        log_scale_sq=log_sq,
+        step_since=step_since,
+    )
+    held = (change < limit) & (fit.step_count >= 2 * step_since)
+    return fit, held, change
+
+
+def _rechart(centering, proposal, old, new):
+    """The same model point in chart `new`, with its log density and gradient from those
+    in chart `old`: no evaluation of the density.
+
+    The map back to `old` changes only the effect coordinates, scaling each by
+    `exp((old - new) log_scale)` given the others, so its log Jacobian is the sum of those
+    exponents.
+    """
+    groups = centering.groups
+    location, log_scale = _effect_prior(centering, proposal.position)
+    z = (proposal.position[groups] - old * location) * jnp.exp(-old * log_scale)
+    position = proposal.position.at[groups].set(
+        new * location + z * jnp.exp(new * log_scale)
+    )
+
+    def back(x):
+        m, s = _effect_prior(centering, x)
+        return x.at[groups].set(old * m + (x[groups] - new * m) * jnp.exp((old - new) * s))
+
+    def log_jacobian(x):
+        return jnp.sum((old - new) * _effect_prior(centering, x)[1])
+
+    _, pullback = jax.vjp(back, position)
+    grad = pullback(proposal.grad)[0] + jax.grad(log_jacobian)(position)
+    return proposal._replace(
+        position=position,
+        logdensity=proposal.logdensity + log_jacobian(position),
+        grad=grad,
+    )
+
+
+def _progress(completed, warming):
+    """A lane's count of completed warmup transitions, standardized across the warming
+    lanes (mean and standard deviation through psums over lanes) and clipped to [-2, 2];
+    zero when every warming lane has completed the same number."""
+    weight = warming.astype(completed.dtype)
+    count, total = jax.lax.psum((weight, weight * completed), "lanes")
+    deviation = completed - total / jnp.maximum(count, 1)
+    spread = jax.lax.psum(weight * deviation**2, "lanes") / jnp.maximum(count, 1)
+    positive = spread > 0
+    z = deviation / jnp.sqrt(jnp.where(positive, spread, 1))
+    return jnp.where(positive, jnp.clip(z, -2, 2), 0)
+
+
+def _tuned(chain, stats, centering):
+    """The chain with the step size, metric and (with a Centering) chart in `stats`."""
+    chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
+    return chain if centering is None else chain._replace(chart=stats.fit.chart)
+
+
 def _stream_step(
     logdensity,
     max_depth,
@@ -589,9 +776,11 @@ def _stream_step(
     over lanes, so every lane computes the same estimates and the same decision. A chain
     installs the estimates when its trajectory ends. In the round warmup stops, every
     chain installs the final estimates and starts its first sampling transition from its
-    current state, abandoning a warmup trajectory still in progress.
+    current state, abandoning a warmup trajectory still in progress. With a Centering,
+    each chain runs in its own chart and moves to the pooled one when it installs.
     """
-    chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
+    centering = schedule.centering
+    chain = _tuned(chain, stats, centering)
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
         logdensity, max_depth, chain, lane, warmup_info=True
     )
@@ -643,20 +832,42 @@ def _stream_step(
         own_reports=step_keep * fit.own_reports + reports.astype(dtype),
         own_steps=step_keep * fit.own_steps + jnp.where(reports, implied, 0),
     )
+    if centering is not None:
+        fit, settled, chart_change = _pool_centering(
+            centering,
+            fit,
+            stats.fit,
+            lane.proposal,
+            chain.chart,
+            reports,
+            step_keep,
+            schedule.tolerance,
+        )
+        held = held & settled
+        change = jnp.maximum(change, chart_change)
     error = _standard_error(jax.lax.psum(_own_sums(fit), "lanes"), policy)
     # Settled: no change beyond the tolerance while the evidence doubled, and estimates
     # whose two standard errors are within it.
     statistic = jnp.maximum(change, 2 * error)
     stable = held & jnp.isfinite(statistic) & (statistic < jnp.log(schedule.tolerance))
+    # The same installed estimates and the same decision in every lane (see _first_lane).
+    stable, step, metric = _first_lane(
+        (stable, jnp.exp(fit.log_step), jnp.exp(fit.log_metric))
+    )
     freeze = warming & stable
-    step = jnp.exp(fit.log_step)
+    jittered = step  # the next warmup trajectory's step size
+    if schedule.synchronize > 0:
+        completed = (stats.transitions[0] + ended).astype(dtype)
+        jittered = jittered * jnp.exp(-schedule.synchronize * _progress(completed, warming))
     if schedule.jitter > 0:
         key = jax.random.fold_in(jax.random.fold_in(chain.key, lane.draw), 0x7A11)
         noise = jax.random.normal(key, (), dtype)
-        jittered = step * jnp.exp(schedule.jitter * noise)
-    else:
-        jittered = step
-    metric = jnp.exp(fit.log_metric)
+        jittered = jittered * jnp.exp(schedule.jitter * noise)
+    if centering is not None:
+        install = warming & (ended | freeze)
+        recharted = _rechart(centering, lane.proposal, chain.chart, fit.centering)
+        lane = lane._replace(proposal=_where(install, recharted, lane.proposal))
+        fit = fit._replace(chart=jnp.where(install, fit.centering, fit.chart))
     spent = jnp.where(ended | freeze, rec.num_integration_steps, 0)
     next_stats = Adaptation(
         jnp.where(freeze, step, jnp.where(ended, jittered, stats.step)),
@@ -672,15 +883,12 @@ def _stream_step(
     )
     restart, doubling = ended | freeze, sub_done | freeze
     if not stream:
-        updated = chain._replace(step_size=next_stats.step, inverse_mass=next_stats.metric)
-        lane = _begin_next(updated, lane, restart, doubling)
+        lane = _begin_next(_tuned(chain, next_stats, centering), lane, restart, doubling)
         return lane._replace(active=lane.active & ~freeze), next_stats
     keep = lane.active & ~warming & ended
     next_stats = _where(warming, next_stats, stats)
-    updated = chain._replace(
-        key=jnp.where(freeze, sampling_key, chain.key),
-        step_size=next_stats.step,
-        inverse_mass=next_stats.metric,
+    updated = _tuned(chain, next_stats, centering)._replace(
+        key=jnp.where(freeze, sampling_key, chain.key)
     )
     lane = lane._replace(draw=jnp.where(freeze, 0, lane.draw))
     lane = _begin_next(updated, lane, restart, doubling)
@@ -863,19 +1071,16 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
                 lambda chain, lane: _begin_doubling(_begin_transition(chain, lane))
             )(chains, lanes)
             lanes = jax.vmap(_where)(take, started, lanes)
-        initial = jax.vmap(
-            partial(
-                _initial,
-                n_windows=n_windows,
-                policy=policy,
-                include_initial=getattr(policy, "include_initial", False),
-                streaming=isinstance(schedule, PooledStreaming),
-            )
-        )(
+        initial = _initial_lanes(
             lanes.proposal.position,
             lanes.proposal.grad,
             chains.step_size,
             chains.inverse_mass,
+            _centering_chart(schedule, chains),
+            n_windows=n_windows,
+            policy=policy,
+            include_initial=getattr(policy, "include_initial", False),
+            streaming=isinstance(schedule, PooledStreaming),
         )
         if isinstance(schedule, PooledStreaming):
             initial = _start_stream(initial, take)
@@ -1013,6 +1218,8 @@ def _prepare_warmup(
         _check_streaming(
             diagonal, structured, queue, width, n_jobs, acceptance, restart_dual
         )
+        if schedule.centering is not None:
+            _check_centering(schedule.centering, queue)
     for name, shape in (("step_size", (n_jobs,)), ("inverse_mass", (n_jobs, dim))):
         if name == "inverse_mass" and isinstance(queue.inverse_mass, MetricFactor):
             continue
@@ -1028,6 +1235,29 @@ def _prepare_warmup(
             inverse_mass=_prepare_factor(queue.inverse_mass, structured.max_reflections)
         )
     return logdensity, queue, width, budgets, structured or diagonal, schedule, max_depth
+
+
+def _check_centering(centering, queue):
+    """A Centering needs every job's starting chart, effects inside the position and a
+    prior that does not read them."""
+    groups = centering.groups
+    n_jobs, dim = queue.position.shape
+    shape = (n_jobs, *groups.shape)
+    if queue.chart is None or queue.chart.shape != shape:
+        raise ValueError(f"A Centering needs jobs.chart of shape {shape}.")
+    if np.any((queue.chart < 0) | (queue.chart > 1)):
+        raise ValueError("Charts must lie in [0, 1].")
+    if groups.max() >= dim:
+        raise ValueError("groups names coordinates beyond the position.")
+    tangent = np.zeros(dim, queue.position.dtype)
+    tangent[groups.ravel()] = 1
+    _, read = jax.jvp(
+        partial(_effect_prior, centering),
+        (jnp.asarray(queue.position[0]),),
+        (jnp.asarray(tangent),),
+    )
+    if any(np.any(np.asarray(x) != 0) for x in read):
+        raise ValueError("prior must not read the effect coordinates in groups.")
 
 
 def _check_streaming(diagonal, structured, queue, width, n_jobs, acceptance, restart_dual):
@@ -1117,27 +1347,28 @@ def warmup(
     n_jobs, dim = queue.position.shape
     dtype = queue.position.dtype
     n_windows = len(budgets)
-    lanes, chains = _empty_lanes(width, dim, dtype, max_depth, data, queue.inverse_mass)
-    stats = jax.vmap(
-        partial(
-            _initial,
-            n_windows=n_windows,
-            policy=policy,
-            streaming=isinstance(schedule, PooledStreaming),
-        )
-    )(
+    lanes, chains = _empty_lanes(
+        width, dim, dtype, max_depth, data, queue.inverse_mass, queue.chart
+    )
+    stats = _initial_lanes(
         lanes.proposal.position,
         lanes.proposal.grad,
         jnp.ones(width, dtype),
         chains.inverse_mass,
+        _centering_chart(schedule, chains),
+        n_windows=n_windows,
+        policy=policy,
+        streaming=isinstance(schedule, PooledStreaming),
     )
     keys = np.empty_like(queue.key)
+    learned = _centering_chart(schedule, chains) is not None
     frozen = Jobs(
         keys,
         np.empty_like(queue.position),
         np.empty_like(queue.step_size),
         jax.tree.map(np.empty_like, queue.inverse_mass),
         jobs.dataset,
+        None if queue.chart is None else queue.chart.copy(),
     )
     counts = [np.empty((n_jobs, n_windows), np.int32) for _ in range(3)]
     refill, run = _compiled_warmup(
@@ -1185,6 +1416,8 @@ def warmup(
             jax.tree.leaves(frozen.inverse_mass), jax.tree.leaves(stats.metric), strict=True
         ):
             output[ids] = np.asarray(values[finished])
+        if learned:
+            frozen.chart[ids] = np.asarray(stats.fit.chart[finished])
         for output, values in zip(
             counts, (stats.evaluations, stats.transitions, stats.divergences), strict=True
         ):

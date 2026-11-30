@@ -1,8 +1,12 @@
 """Independent choices for fitting a diagonal metric and scheduling warmup."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from math import isfinite
 from operator import index
+from typing import Any
+
+import numpy as np
 
 SOURCES = ("selected", "eligible_selected", "nuts", "eligible_leaves")
 CLOCKS = ("gradients", "transitions")
@@ -106,6 +110,37 @@ class AdaptiveWindows:
         ) + (index(self.final_window),)
 
 
+@dataclass(frozen=True, eq=False)
+class Centering:
+    """Location-scale effects whose partial centering PooledStreaming learns online.
+
+    The density takes the chart as runtime data (`Jobs.chart`): in chart `c`, an array of
+    `groups.shape`, the effect coordinates are `position[groups] = c * mu + z *
+    exp(c * log_scale)`, where `c = 0` is noncentered and `c = 1` centered, and
+    `prior(position)` returns `(mu, log_scale)`, each broadcastable to `groups.shape`, from
+    the coordinates outside `groups`. Each effect's `c` targets the share of its spread
+    that its data explain, evaluated at a population scale `z_low` standard deviations
+    below the estimated one (the moment initializer's rule).
+    """
+
+    groups: Any
+    prior: Callable
+    z_low: float = 3.29
+
+    def __post_init__(self):
+        groups = np.array(self.groups)
+        if groups.size == 0 or not np.issubdtype(groups.dtype, np.integer):
+            raise ValueError("groups must be a nonempty integer index array.")
+        if groups.min() < 0 or np.unique(groups).size != groups.size:
+            raise ValueError("groups must hold distinct nonnegative coordinates.")
+        groups.setflags(write=False)
+        object.__setattr__(self, "groups", groups)
+        if not callable(self.prior):
+            raise TypeError("prior must be a function of the position.")
+        if not isfinite(self.z_low) or self.z_low < 0:
+            raise ValueError("z_low must be finite and nonnegative.")
+
+
 @dataclass(frozen=True)
 class PooledStreaming:
     """Adapt one diagonal metric and one step size for all chains, online, and start every
@@ -119,17 +154,29 @@ class PooledStreaming:
     doubled, and its two standard errors (chains as independent clusters) are within
     that factor: for the metric, its coordinate scales (the change up to a common
     factor); and the step size. `jitter` > 0 gives each warmup trajectory its own
-    log-normal step size about the shared estimate.
+    log-normal step size about the shared estimate. `synchronize` > 0 scales the step
+    size of a chain's next warmup trajectory by `exp(-synchronize * z)`, where `z` is its
+    number of completed warmup transitions standardized across the warming chains and
+    clipped to [-2, 2]: chains further along take smaller steps, so the chains' counts of
+    completed transitions draw together. `centering` (a `Centering`) also learns each
+    effect's partial centering from all chains and moves every chain to the pooled chart
+    when its trajectory ends; the jobs then need a starting chart (`Jobs.chart`), and
+    warmup returns the frozen one.
     """
 
     tolerance: float = 1.1
     jitter: float = 0.0
+    synchronize: float = 0.0
+    centering: Centering | None = None
 
     def __post_init__(self):
         if not isfinite(self.tolerance) or self.tolerance <= 1:
             raise ValueError("tolerance must be finite and greater than one.")
-        if not isfinite(self.jitter) or self.jitter < 0:
-            raise ValueError("jitter must be finite and nonnegative.")
+        for name in ("jitter", "synchronize"):
+            if not isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f"{name} must be finite and nonnegative.")
+        if self.centering is not None and not isinstance(self.centering, Centering):
+            raise TypeError("centering must be a Centering.")
 
     def lengths(self):
         return (1,)  # one warmup phase, without a budget

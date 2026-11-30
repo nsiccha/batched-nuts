@@ -37,6 +37,9 @@ class Jobs(NamedTuple):
     step_size: Any  # (num_jobs,)
     inverse_mass: Any  # (num_jobs, dim) diagonal inverse mass, or MetricFactor
     dataset: Any = None  # row per chain in a data table; omit to share the entire input
+    # (num_jobs, ...) a chart per chain, passed to the density: `logdensity(position,
+    # chart)`, or `logdensity(position, chart, data)` with data; omit for neither
+    chart: Any = None
 
 
 class Draws(NamedTuple):
@@ -60,6 +63,7 @@ class Chain(NamedTuple):
     step_size: Any
     inverse_mass: Any
     data: Any  # the chain's slice of the data
+    chart: Any = None  # the chain's chart (see `Jobs.chart`)
 
 
 class Point(NamedTuple):
@@ -120,6 +124,7 @@ class Record(NamedTuple):
     is_divergent: Any
     is_turning: Any
     acceptance_rate: Any
+    chart: Any = None  # the chart of the position, when the jobs have charts
 
 
 class State(NamedTuple):
@@ -207,7 +212,7 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     step_size = lane.direction * chain.step_size
     momentum = start.momentum + step_size * 0.5 * start.grad
     position = start.position + step_size * _velocity(inverse_mass, momentum)
-    logp, grad = jax.value_and_grad(logdensity)(position, chain.data)
+    logp, grad = jax.value_and_grad(logdensity)(position, *_density_inputs(chain))
     momentum = momentum + step_size * 0.5 * grad
     end = Point(position, momentum, grad)
 
@@ -283,6 +288,7 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
         is_divergent=diverging,
         is_turning=turning,
         acceptance_rate=jnp.exp(merged.sum_log_accept) / num_steps,
+        chart=chain.chart,
     )
     done = lane.active & ended
 
@@ -397,13 +403,16 @@ def _assign(logdensity, lanes: Lane, chains: Chain, take, job, jobs: Jobs, data)
         data=jax.tree.map(
             lambda table, old: choose(table[jobs.dataset], old), data, chains.data
         ),
+        chart=None if jobs.chart is None else choose(jobs.chart, chains.chart),
     )
     taken = _start_lanes(logdensity, lanes, chains, jobs.position)
     return jax.vmap(_where)(take, taken, lanes), chains
 
 
 def _start_lanes(logdensity, lanes, chains, position):
-    logp, grad = jax.vmap(jax.value_and_grad(logdensity))(position, chains.data)
+    logp, grad = jax.vmap(jax.value_and_grad(logdensity))(
+        position, *_density_inputs(chains)
+    )
     taken = lanes._replace(
         active=jnp.ones_like(lanes.active),
         draw=jnp.zeros_like(lanes.draw),
@@ -427,8 +436,8 @@ def _compiled(logdensity: Callable, max_depth: int):
     return refill, loop
 
 
-def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None):
-    """Lanes without chains."""
+def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None, chart=None):
+    """Lanes without chains (`chart`: the jobs' charts, whose row shape the lanes take)."""
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
     table = jnp.zeros((max_depth, dim), dtype)
     index = jnp.int32(0)
@@ -460,7 +469,8 @@ def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None):
         if isinstance(metric, MetricFactor)
         else vector
     )
-    chain = Chain(index, key, scalar, initial_metric, None)
+    row = None if chart is None else jnp.zeros(jnp.shape(chart)[1:], dtype)
+    chain = Chain(index, key, scalar, initial_metric, None, row)
     chains = _repeat(chain, num_lanes)._replace(data=_chain_data(data, num_lanes))
     return _repeat(lane, num_lanes), chains
 
@@ -480,11 +490,12 @@ def _repeat(tree, n):
     return jax.tree.map(lambda x: jnp.broadcast_to(x, (n,) + jnp.shape(x)), tree)
 
 
-def _empty(num_lanes, dim, dtype, max_depth, buffer_size, data, metric=None):
-    lanes, chains = _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric)
+def _empty(num_lanes, dim, dtype, max_depth, buffer_size, data, metric=None, chart=None):
+    lanes, chains = _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric, chart)
     index = jnp.int32(0)
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
-    record = Record(index, index, vector, scalar, index, False, False, scalar)
+    row = None if chart is None else jnp.zeros(jnp.shape(chart)[1:], dtype)
+    record = Record(index, index, vector, scalar, index, False, False, scalar, row)
     state = State(
         lanes=lanes,
         records=_repeat(record, buffer_size),
@@ -495,11 +506,16 @@ def _empty(num_lanes, dim, dtype, max_depth, buffer_size, data, metric=None):
     return state, chains
 
 
+def _density_inputs(chain):
+    """The arguments of the internal density after the position: (data[, chart])."""
+    return (chain.data,) if chain.chart is None else (chain.data, chain.chart)
+
+
 def _bind_shared_data(logdensity, shared_data):
     # Called inside jit: shared_data is a runtime operand outside the per-lane vmap.
     if shared_data is None:
         return logdensity
-    return lambda position, _: logdensity(position, shared_data)
+    return lambda position, _, *chart: logdensity(position, shared_data, *chart)
 
 
 def _prepare_data(data, queue, *, lower=False):
@@ -528,6 +544,11 @@ def _prepare_queue(logdensity, jobs, data):
         raise TypeError("`jobs.position` must be a floating point array.")
     dtype = position.dtype
     num_jobs = len(position)
+    chart = None if jobs.chart is None else np.asarray(jobs.chart, dtype)
+    if chart is not None:
+        if chart.ndim < 1 or len(chart) != num_jobs or not np.all(np.isfinite(chart)):
+            raise ValueError("jobs.chart must have one finite row per job.")
+        logdensity = _chart_last(logdensity, data is not None)
     if data is None:
         logdensity = _without_data(logdensity)
         dataset = np.zeros(num_jobs, np.int32)
@@ -544,6 +565,7 @@ def _prepare_queue(logdensity, jobs, data):
             else np.asarray(jobs.inverse_mass, dtype)
         ),
         dataset=dataset,
+        chart=chart,
     )
     return logdensity, queue
 
@@ -575,6 +597,8 @@ def sample(
     logdensity
         The log density of one chain's target: `logdensity(position)`, or
         `logdensity(position, data_slice)` when `data` is given.  `position` is a vector.
+        With `jobs.chart`, the chain's chart follows the position:
+        `logdensity(position, chart)` or `logdensity(position, chart, data_slice)`.
     jobs
         The chains: keys, positions, step sizes and inverse mass diagonals or factors.
         With a diagonal, transition `t` of a chain is the transition of
@@ -619,15 +643,17 @@ def sample(
 
     def collect(state):
         """Move the finished transitions from the record buffer to `draws`."""
-        records = Record(*(np.asarray(x)[: int(state.num_records)] for x in state.records))
+        records = jax.tree.map(
+            lambda x: np.asarray(x)[: int(state.num_records)], state.records
+        )
         for name, values in records._asdict().items():
-            if name not in ("job", "draw"):
+            if name not in ("job", "draw", "chart"):
                 getattr(draws, name)[records.job, records.draw] = values
         return state._replace(num_records=jnp.zeros((), jnp.int32))
 
     refill, loop = _compiled(logdensity, max_depth)
     state, chains = _empty(
-        num_lanes, dim, dtype, max_depth, buffer_size, data, queue.inverse_mass
+        num_lanes, dim, dtype, max_depth, buffer_size, data, queue.inverse_mass, queue.chart
     )
     next_job = num_iterations = num_evaluations = 0
     while True:
@@ -648,4 +674,13 @@ def sample(
 
 @lru_cache(maxsize=16)
 def _without_data(logdensity):
-    return lambda position, _: logdensity(position)
+    return lambda position, _, *chart: logdensity(position, *chart)
+
+
+@lru_cache(maxsize=16)
+def _chart_last(logdensity, with_data):
+    """The internal argument order (position, data, chart) of `logdensity(position, chart
+    [, data])`; `_without_data` then drops the data."""
+    if with_data:
+        return lambda position, data, chart: logdensity(position, chart, data)
+    return logdensity

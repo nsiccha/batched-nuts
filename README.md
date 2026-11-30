@@ -228,6 +228,55 @@ the shared estimate, with that standard deviation in the log step size. The esti
 attributes each acceptance statistic to the step size that produced it. Sampling
 uses the shared estimate without jitter.
 
+`synchronize` (default 0) instead gives the chains that are further along smaller
+steps. When a chain's warmup trajectory ends, its next one uses the shared step size
+times `exp(-synchronize * z)`. Here `z` is the chain's number of completed warmup
+transitions, standardized over the warming chains and clipped to [-2, 2]. A smaller
+step makes the next trajectory longer, so a chain that has completed more transitions
+than the others completes its next one later, and the chains' counts draw together.
+Their acceptance statistics still come from a spread of step sizes. `jitter` and
+`synchronize` combine: the random factor multiplies the systematic one.
+
+#### Partial centering
+
+For a hierarchical model, `centering=Centering(groups, prior)` also learns how far to
+center each effect, from all chains, online. The density then takes a chart as runtime
+data: `logdensity(position, chart)`, or `logdensity(position, chart, data)`. In chart
+`c` (an array of `groups.shape`), the effect coordinates are
+`position[groups] = c * mu + z * exp(c * log_scale)`, where `c = 0` is noncentered and
+`c = 1` centered. `prior(position)` returns each effect's prior location `mu` and log
+scale, broadcastable to `groups.shape`, from the coordinates outside `groups`. The jobs
+carry their starting chart in `Jobs.chart`, for example an initializer's, with their
+positions and inverse masses in that chart:
+
+```python
+centering = batched_nuts.Centering(groups, prior)   # prior(q) -> (mu, log_scale)
+schedule = batched_nuts.PooledStreaming(centering=centering)
+jobs = jobs._replace(chart=start_chart)             # (num_jobs, *groups.shape)
+fit = batched_nuts.warmup(logdensity, jobs, data=obs, schedule=schedule)
+draws = batched_nuts.sample(logdensity, fit.jobs, 1000, data=obs)  # in fit.jobs.chart
+```
+
+Each trajectory end adds, per effect, the squared score of the noncentered effect, the
+squared prior scale and the log prior scale to pooled means. The mean squared score is
+`1 + lambda E[s**2]`, where `lambda` is the data's precision on the effect, whatever
+chart the chains are in. The target chart is the share of the effect's spread that its
+data explain, `lambda s**2 / (1 + lambda s**2)`, at a low prior scale `s`: `z_low`
+(default 3.29) standard deviations of the log scale below its mean. A funnel whose
+data say little about its effects so becomes noncentered, and precisely observed
+effects centered. This is the rule of the moment initializer, so the sampler continues
+the centering an initializer fitted with it. A chain moves to the pooled chart when
+its trajectory ends: its position, log density and gradient are mapped exactly, with
+no density evaluation. When the pooled chart moves, the pooled moments and metric of
+the effect coordinates are rescaled with it. A change of the chart beyond
+`log(tolerance)` keeps warmup going, like a change of the metric or step size.
+
+`warmup` returns the frozen chart in `fit.jobs.chart`, the same for every chain. The
+draws are in that chart; convert them to model coordinates with your own map. In
+`sample_batches`, every record carries the chart of its position in `records.chart`.
+A `Jobs.chart` without a `Centering` is passed to the density unchanged, with any
+schedule.
+
 Use it only for chains that start in one region. Pooled estimates assume that every
 chain's evidence describes the same distribution. From dispersed starts on a
 hierarchical model that is false: chains still stuck in a funnel neck add their

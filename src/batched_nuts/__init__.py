@@ -7,6 +7,7 @@ from batched_nuts.metric import MetricFactor
 from batched_nuts.nuts import Draws, Jobs, sample
 from batched_nuts.policy import (
     AdaptiveWindows,
+    Centering,
     DiagonalAdaptation,
     FixedWindows,
     PooledStreaming,
@@ -29,6 +30,7 @@ __all__ = [
     "BranchBatch",
     "Branching",
     "BranchOrigin",
+    "Centering",
     "Parent",
     "DiagonalAdaptation",
     "FixedWindows",
