@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.17
+
+`charted_module(module, prepared)` wraps a charted JAX module, such as one that
+ReactiveKernelsPPL emits with `jax_source(built, plan; cells)`, for
+`PooledStreaming(centering=...)`. Such a module takes its chart as a dict with one
+entry per cell. The wrapper's `density`, `to_model` and `from_model` take it as one flat
+array, every cell's elements in `CELLS` order and each cell in its packed
+(column-major) order. Its `centering` has the cells' coordinates as `groups` and their
+`endpoints` as `prior`, and its `target` is the centering each cell's model is written
+in. Cells whose location or log scale reads another cell (level above 1) are refused.
+Nothing else changes.
+
 ## 0.1.16
 
 Removed `hierarchical_start`, `HierarchicalStart`, `GroupedDensity` and `GroupFactor`

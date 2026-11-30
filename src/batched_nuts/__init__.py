@@ -1,6 +1,7 @@
 """NUTS for many chains at once in JAX, batched by gradient evaluation."""
 
 from batched_nuts.branching import Branch, Branching, BranchOrigin, Parent
+from batched_nuts.charted import ChartedModule, charted_module
 from batched_nuts.metric import MetricFactor
 from batched_nuts.nuts import Draws, Jobs, sample
 from batched_nuts.policy import (
@@ -29,6 +30,7 @@ __all__ = [
     "Branching",
     "BranchOrigin",
     "Centering",
+    "ChartedModule",
     "Parent",
     "DiagonalAdaptation",
     "FixedWindows",
@@ -42,6 +44,7 @@ __all__ = [
     "WarmupEvent",
     "WarmupResult",
     "WindowEvidence",
+    "charted_module",
     "lower_sample_batches",
     "sample",
     "sample_batches",

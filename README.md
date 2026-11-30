@@ -277,6 +277,25 @@ draws are in that chart; convert them to model coordinates with your own map. In
 A `Jobs.chart` without a `Centering` is passed to the density unchanged, with any
 schedule.
 
+A module that ReactiveKernelsPPL emits with `jax_source(built, plan; cells)` takes its
+chart as a dict with one entry per cell, and its log density already contains the
+chart. `charted_module(module, prepared)` wraps it for this schedule. Its `density`,
+`to_model` and `from_model` take the chart as one flat array, every cell's elements in
+the module's `CELLS` order, each cell in its packed (column-major) order. Its
+`centering` has the cells' coordinates as `groups` and their endpoints as `prior`,
+and its `target` is the centering each cell's model is written in:
+
+```python
+model = batched_nuts.charted_module(module, module.prepare_data(**inputs))
+schedule = batched_nuts.PooledStreaming(centering=model.centering)
+jobs = jobs._replace(chart=np.broadcast_to(model.target, (num_jobs, model.target.size)))
+fit = batched_nuts.warmup(model.density, jobs, schedule=schedule)
+draws = batched_nuts.sample(model.density, fit.jobs, 1000)  # in fit.jobs.chart
+```
+
+Only cells whose location and log scale read no other cell are supported (level 1 in
+`CELLS`), and the prepared data are constants of the wrapped functions.
+
 Use it only for chains that start in one region. Pooled estimates assume that every
 chain's evidence describes the same distribution. From dispersed starts on a
 hierarchical model that is false: chains still stuck in a funnel neck add their
