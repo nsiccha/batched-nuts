@@ -1,5 +1,4 @@
-"""PooledStreaming's online partial centering for a charted JAX module, such as one that
-ReactiveKernelsPPL emits with `jax_source(built, plan; cells)`.
+"""PooledStreaming's online partial centering for a charted JAX module.
 
 Such a module takes the partial centering of its cells as runtime data: every function
 is `f(q, chart, **prepared)`, with `chart` a dict holding one value per cell, a float or
@@ -47,7 +46,7 @@ def charted_module(module, prepared, *, z_low=3.29) -> ChartedModule:
     """
     cells = list(module.CELLS)
     if not cells:
-        raise ValueError("The module has no cells; emit it with jax_source(...; cells).")
+        raise ValueError("The module has no cells: its CELLS list is empty.")
     nested = [c["name"] for c in cells if int(c.get("level", 1)) != 1]
     if nested:
         raise ValueError(

@@ -277,9 +277,9 @@ draws are in that chart; convert them to model coordinates with your own map. In
 A `Jobs.chart` without a `Centering` is passed to the density unchanged, with any
 schedule.
 
-A module that ReactiveKernelsPPL emits with `jax_source(built, plan; cells)` takes its
-chart as a dict with one entry per cell, and its log density already contains the
-chart. `charted_module(module, prepared)` wraps it for this schedule. Its `density`,
+A charted JAX module takes its chart as a dict with one entry per cell, and its log
+density already contains the chart (the protocol is described in
+`src/batched_nuts/charted.py`). `charted_module(module, prepared)` wraps it for this schedule. Its `density`,
 `to_model` and `from_model` take the chart as one flat array, every cell's elements in
 the module's `CELLS` order, each cell in its packed (column-major) order. Its
 `centering` has the cells' coordinates as `groups` and their endpoints as `prior`,

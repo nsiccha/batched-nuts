@@ -1,9 +1,14 @@
 # Changelog
 
+## 0.1.18
+
+Documentation only: `charted_module` and its module protocol are described without
+naming a particular generator of such modules. No behaviour changes.
+
 ## 0.1.17
 
-`charted_module(module, prepared)` wraps a charted JAX module, such as one that
-ReactiveKernelsPPL emits with `jax_source(built, plan; cells)`, for
+`charted_module(module, prepared)` wraps a charted JAX module (one whose functions take
+the partial centering of its cells as runtime data; see `charted.py`) for
 `PooledStreaming(centering=...)`. Such a module takes its chart as a dict with one
 entry per cell. The wrapper's `density`, `to_model` and `from_model` take it as one flat
 array, every cell's elements in `CELLS` order and each cell in its packed

@@ -1,5 +1,5 @@
-"""`charted_module`: PooledStreaming's centering for a charted JAX module (the protocol of
-ReactiveKernelsPPL's `jax_source(built, plan; cells)`), on a hand-written module."""
+"""`charted_module`: PooledStreaming's centering for a charted JAX module (the protocol
+described in `batched_nuts.charted`), on a hand-written module."""
 
 from types import SimpleNamespace
 
