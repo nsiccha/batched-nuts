@@ -2,9 +2,8 @@
 
 import numpy as np
 import pytest
-from scipy.optimize import LbfgsInvHessProduct, minimize
-
 from lbfgs_covariance import lbfgs_covariance_parts
+from scipy.optimize import LbfgsInvHessProduct, minimize
 
 
 @pytest.mark.parametrize("d,m", [(1, 0), (1, 1), (9, 0), (9, 1), (37, 10), (935, 10)])
@@ -14,15 +13,21 @@ def test_selected_entries(d, m, selection):
     s = rng.normal(size=(m, d))
     y = s * np.exp(rng.uniform(-3, 3, d)) + 0.01 * rng.normal(size=(m, d))
     inverse = LbfgsInvHessProduct(s, y)
-    pop = {"none": [], "one": [d - 1], "scattered": list(range(d - 1, -1, -3)),
-           "repeated": [d - 1, 0, d - 1]}[selection]
+    pop = {
+        "none": [],
+        "one": [d - 1],
+        "scattered": list(range(d - 1, -1, -3)),
+        "repeated": [d - 1, 0, d - 1],
+    }[selection]
     original = [x.copy() for x in (inverse.sk, inverse.yk, inverse.rho)]
     dense = inverse.todense()
     dense = 0.5 * (dense + dense.T)
     diagonal, block = lbfgs_covariance_parts(inverse, pop)
     np.testing.assert_allclose(diagonal, np.diag(dense), rtol=2e-12, atol=2e-13)
     np.testing.assert_allclose(block, dense[np.ix_(pop, pop)], rtol=2e-12, atol=2e-13)
-    for actual, expected in zip((inverse.sk, inverse.yk, inverse.rho), original):
+    for actual, expected in zip(
+        (inverse.sk, inverse.yk, inverse.rho), original, strict=True
+    ):
         np.testing.assert_array_equal(actual, expected)
 
 
@@ -36,8 +41,9 @@ def test_optimizer_history(d, maxcor):
         z = x - target
         return np.sum(0.5 * scale * z**2 + 0.01 * z**4), scale * z + 0.04 * z**3
 
-    result = minimize(objective, np.zeros(d), jac=True, method="L-BFGS-B",
-                      options={"maxcor": maxcor})
+    result = minimize(
+        objective, np.zeros(d), jac=True, method="L-BFGS-B", options={"maxcor": maxcor}
+    )
     assert result.nit > maxcor
     dense = result.hess_inv.todense()
     dense = 0.5 * (dense + dense.T)

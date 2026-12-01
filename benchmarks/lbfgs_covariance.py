@@ -35,14 +35,17 @@ def lbfgs_covariance_parts(inverse, population):
     d = inverse.shape[0]
     if np.any(population < 0) or np.any(population >= d):
         raise ValueError("population indices are out of range")
-    if not (np.isfinite(inverse.sk).all() and np.isfinite(inverse.yk).all()
-            and np.isfinite(inverse.rho).all()):
+    if not (
+        np.isfinite(inverse.sk).all()
+        and np.isfinite(inverse.yk).all()
+        and np.isfinite(inverse.rho).all()
+    ):
         raise FloatingPointError("non-finite L-BFGS correction history")
 
     diagonal = np.ones(d)
     # Equality rather than eye also preserves repeated selected indices.
     block = (population[:, None] == population[None, :]).astype(np.float64)
-    for i, (s, y, rho) in enumerate(zip(inverse.sk, inverse.yk, inverse.rho)):
+    for i, (s, y, rho) in enumerate(zip(inverse.sk, inverse.yk, inverse.rho, strict=True)):
         prefix = LbfgsInvHessProduct(inverse.sk[:i], inverse.yk[:i])
         v = prefix.matvec(y)
         coefficient = rho * (1.0 + rho * np.dot(y, v))

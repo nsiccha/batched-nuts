@@ -19,7 +19,7 @@ packages = ["src/batched_nuts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["tests", "benchmarks"]
+pythonpath = ["src", "tests", "benchmarks"]
 
 [tool.ruff]
 line-length = 92
