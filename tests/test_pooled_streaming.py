@@ -62,6 +62,21 @@ def test_schedule_validation():
             PooledStreaming(**bad)
 
 
+@pytest.mark.parametrize("seed", [5, 6])
+def test_many_chains_freeze_once_every_chain_has_doubled_its_evidence(seed):
+    """With many chains the pooled evidence doubles in each early round because more
+    chains report, mostly from the short trajectories that end first. Without the
+    per-chain condition this run froze chains that had not completed one transition,
+    with step sizes 8-11% off; on a 9-dimensional posterior at 1,024 chains, 0.84
+    instead of 0.61."""
+    fit = warmup(
+        gaussian, jobs_for(256, seed=seed), schedule=PooledStreaming(), max_depth=6
+    )
+    assert fit.num_transitions.min() >= 2
+    few = warmup(gaussian, jobs_for(32, seed=seed), schedule=PooledStreaming(), max_depth=6)
+    assert abs(np.log(fit.jobs.step_size[0] / few.jobs.step_size[0])) < 0.05
+
+
 def test_chains_share_one_metric_and_step_size_that_fit_the_target():
     n = 32
     fit = warmup(gaussian, jobs_for(n), schedule=PooledStreaming(), max_depth=6)

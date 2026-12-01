@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.19
+
+**The default U-turn criterion is now Stan's**, so default draws change. Besides the
+checks of every balanced block of a subtree and of the whole trajectory, each block of
+four or more leaves, and the trajectory at each doubling, is also checked across its
+middle: its first half with the first leaf of its second half, and its second half with
+the last leaf of its first half. The end velocities are compared with the sum of all
+momenta. The criterion of NumPyro and `blackjax.nuts` lacks the checks across the middle
+and can miss the U-turn on targets close to an isotropic Gaussian, such as those
+whitened by a Laplace or Pathfinder fit. On a unit Gaussian in 12 dimensions at step
+size 0.874 it averages 31 leapfrog steps per transition, against 5.1 with Stan's, as with
+CmdStan 2.40. `sample`, `sample_batches`, `lower_sample_batches` and `warmup` take
+`uturn="numpyro"` for the previous transitions, which with the same keys remain those of
+`blackjax.nuts`.
+
+`PooledStreaming` warmup no longer stops before the evidence has doubled in every chain,
+not only in the pool. Each chain notes its completed warmup transitions whenever an
+estimate moves, and warmup waits until every warming chain has at least doubled that
+count. With many chains the pooled evidence doubled in each early round because more
+chains reported, mostly from the short trajectories that end first, and warmup could stop
+before some chains had completed a single transition, with too large a step size: 0.84
+instead of 0.61 on a 9-dimensional posterior at 1,024 chains, with divergences during
+sampling. It now stops at 0.60 to 0.62 for 16 to 1,024 chains. There is no new
+parameter.
+
+`sample`, `sample_batches` and `lower_sample_batches` take `step_jitter`. With `j > 0`,
+every sampling transition multiplies the chain's step size by its own factor, uniform in
+`[1 - j, 1 + j]` (as Stan's `stepsize_jitter`), drawn from the transition's key, so the
+draws stay independent of the lane. Warmup transitions are not jittered. The default 0
+draws no extra random numbers.
+
 ## 0.1.18
 
 Documentation only: `charted_module` and its module protocol are described without

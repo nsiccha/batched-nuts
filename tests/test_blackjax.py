@@ -1,4 +1,5 @@
-"""Given the same keys, every transition is the transition of `blackjax.nuts`.
+"""With the NumPyro U-turn criterion and the same keys, every transition is the
+transition of `blackjax.nuts`.
 
 The chains of each test behave very differently (short and maximal trajectories, U-turns,
 divergences), and there are fewer lanes than chains, so that lanes take over new chains
@@ -19,7 +20,13 @@ NUM_DRAWS = 25
 def run_both(make_jobs, num_lanes, max_depth):
     logdensity, jobs, data = make_jobs()
     draws = batched_nuts.sample(
-        logdensity, jobs, NUM_DRAWS, data=data, num_lanes=num_lanes, max_depth=max_depth
+        logdensity,
+        jobs,
+        NUM_DRAWS,
+        data=data,
+        num_lanes=num_lanes,
+        max_depth=max_depth,
+        uturn="numpyro",  # the U-turn criterion of blackjax.nuts
     )
     reference = make_blackjax_sampler(logdensity, max_depth)(jobs, NUM_DRAWS, data)
     reference = {name: np.asarray(value) for name, value in reference.items()}

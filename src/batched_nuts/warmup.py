@@ -18,6 +18,7 @@ from batched_nuts.nuts import (
     _begin_next,
     _begin_transition,
     _bind_shared_data,
+    _check_uturn,
     _empty_lanes,
     _prepare_data,
     _prepare_queue,
@@ -177,6 +178,7 @@ class StreamFit(NamedTuple):
     own_spread: Any  # its weighted contributions to the pooled position, gradient variances
     own_reports: Any  # its trajectory ends after forgetting
     own_steps: Any  # its weighted contributions to inverse_step
+    own_since: Any  # its completed warmup transitions when the estimates last moved
     # With a Centering, per effect (groups.shape), on the step-size clock; else None.
     chart: Any = None  # this lane's chart
     centering: Any = None  # the pooled chart to install
@@ -244,6 +246,7 @@ def _initial(
             jnp.zeros_like(point.mean),
             none,
             none,
+            jnp.zeros((), jnp.int32),
         )
         if chart is not None:  # PooledStreaming with a Centering
             empty = jnp.zeros_like(chart)
@@ -754,6 +757,14 @@ def _tuned(chain, stats, centering):
     return chain if centering is None else chain._replace(chart=stats.fit.chart)
 
 
+def _unjittered_while_warming(chain, sampling):
+    """The chain for this leapfrog step: a sampling step jitter applies only to the
+    transitions of chains that have finished warmup (`sampling`)."""
+    if chain.step_jitter is None:
+        return chain
+    return chain._replace(step_jitter=jnp.where(sampling, chain.step_jitter, 0))
+
+
 def _stream_step(
     logdensity,
     max_depth,
@@ -782,7 +793,11 @@ def _stream_step(
     centering = schedule.centering
     chain = _tuned(chain, stats, centering)
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
-        logdensity, max_depth, chain, lane, warmup_info=True
+        logdensity,
+        max_depth,
+        _unjittered_while_warming(chain, stats.phase > 0),
+        lane,
+        warmup_info=True,
     )
     fit = stats.fit
     dtype = fit.weight.dtype
@@ -850,6 +865,20 @@ def _stream_step(
     # whose two standard errors are within it.
     statistic = jnp.maximum(change, 2 * error)
     stable = held & jnp.isfinite(statistic) & (statistic < jnp.log(schedule.tolerance))
+    # The evidence must also have doubled in every chain, not only in the pool: with many
+    # chains the pooled evidence doubles in each early round because more chains report,
+    # mostly from the short trajectories that end first, and the estimates can look
+    # settled before some chains have completed a single transition. So each chain
+    # notes its completed transitions whenever an estimate moves, and warmup waits until
+    # every warming chain has at least doubled that count (and completed two).
+    moved = (fit.metric_since != stats.fit.metric_since) | (
+        fit.step_since != stats.fit.step_since
+    )
+    completed = stats.transitions[0] + ended
+    own_since = jnp.where(_first_lane(moved), completed, fit.own_since)
+    fit = fit._replace(own_since=own_since)
+    behind = warming & (completed < 2 * jnp.maximum(own_since, 1))
+    stable &= jax.lax.psum(behind.astype(jnp.int32), "lanes") == 0
     # The same installed estimates and the same decision in every lane (see _first_lane).
     stable, step, metric = _first_lane(
         (stable, jnp.exp(fit.log_step), jnp.exp(fit.log_metric))
@@ -946,7 +975,11 @@ def _warm_step(
         )
     chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
-        logdensity, max_depth, chain, lane, warmup_info=True
+        logdensity,
+        max_depth,
+        _unjittered_while_warming(chain, stats.phase >= budgets.size),
+        lane,
+        warmup_info=True,
     )
     phase = stats.phase
     last = budgets.size - 1
@@ -1311,6 +1344,7 @@ def warmup(
     data=None,
     num_lanes=None,
     max_depth=10,
+    uturn="stan",
 ) -> WarmupResult:
     """Learn an inverse mass and step size for each chain.
 
@@ -1328,7 +1362,9 @@ def warmup(
     windows at zero and store final calibration counts in the last column.
     As in `sample`, pass one shared dataset directly as `data`, or select rows
     from a table with `jobs.dataset`. The frozen jobs retain this choice.
+    `uturn` selects the U-turn criterion of the warmup transitions, as in `sample`.
     """
+    uturn_stan = _check_uturn(uturn)
     logdensity, queue, width, budgets, policy, schedule, max_depth = _prepare_warmup(
         logdensity,
         jobs,
@@ -1348,7 +1384,14 @@ def warmup(
     dtype = queue.position.dtype
     n_windows = len(budgets)
     lanes, chains = _empty_lanes(
-        width, dim, dtype, max_depth, data, queue.inverse_mass, queue.chart
+        width,
+        dim,
+        dtype,
+        max_depth,
+        data,
+        queue.inverse_mass,
+        queue.chart,
+        uturn_stan=uturn_stan,
     )
     stats = _initial_lanes(
         lanes.proposal.position,

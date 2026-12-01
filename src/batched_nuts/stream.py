@@ -16,6 +16,8 @@ from batched_nuts.nuts import (
     _bind_shared_data,
     _broadcast_data,
     _chain_data,
+    _check_step_jitter,
+    _check_uturn,
     _compiled,
     _empty,
     _prepare_data,
@@ -310,6 +312,8 @@ def sample_batches(
     on_warmup: Callable[[tuple[WarmupEvent, ...]], None] | None = None,
     include_window_evidence=False,
     branching: Branching | None = None,
+    step_jitter=0.0,
+    uturn="stan",
 ) -> Iterator[DrawBatch | BranchBatch]:
     """Run one lane per job. Yield bounded host batches without a per-chain draw quota.
 
@@ -333,6 +337,11 @@ def sample_batches(
     Pass `data=observations` and omit `jobs.dataset` to share one runtime
     dataset across all chains. With explicit indices, the density receives each
     job's selected row of the data tree. Equal indices also share one row.
+
+    `step_jitter=j > 0` multiplies the step size of every sampling transition by its
+    own factor, uniform in [1 - j, 1 + j], as in `sample`. Warmup transitions are not
+    jittered (PooledStreaming has its own `jitter`); branched children inherit it.
+    `uturn` selects the U-turn criterion of warmup and sampling, as in `sample`.
     """
     yield from _prepare_stream(
         logdensity,
@@ -351,6 +360,8 @@ def sample_batches(
         on_warmup,
         include_window_evidence,
         branching,
+        step_jitter=step_jitter,
+        uturn=uturn,
         lower=False,
     )
 
@@ -373,6 +384,8 @@ def lower_sample_batches(
     on_warmup: Callable[[tuple[WarmupEvent, ...]], None] | None = None,
     include_window_evidence=False,
     branching: Branching | None = None,
+    step_jitter=0.0,
+    uturn="stan",
 ) -> LoweredStream | None:
     """Lower the startup and first round loop that sample_batches would execute.
 
@@ -400,6 +413,8 @@ def lower_sample_batches(
         on_warmup,
         include_window_evidence,
         branching,
+        step_jitter=step_jitter,
+        uturn=uturn,
         lower=True,
     )
 
@@ -422,8 +437,12 @@ def _prepare_stream(
     include_window_evidence,
     branching,
     *,
+    step_jitter=0.0,
+    uturn="stan",
     lower,
 ):
+    step_jitter = _check_step_jitter(step_jitter)
+    uturn_stan = _check_uturn(uturn)
     if on_warmup is not None and not callable(on_warmup):
         raise TypeError("on_warmup must be callable.")
     if not isinstance(include_window_evidence, (bool, np.bool_)):
@@ -484,7 +503,16 @@ def _prepare_stream(
 
     def buffers(data, metric):
         state, chains = _empty(
-            width, dim, dtype, max_depth, size, data, metric, queue.chart
+            width,
+            dim,
+            dtype,
+            max_depth,
+            size,
+            data,
+            metric,
+            queue.chart,
+            step_jitter,
+            uturn_stan,
         )
         stats = None
         if schedule is not None:

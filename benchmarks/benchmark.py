@@ -137,6 +137,7 @@ def main():
                 data=data,
                 num_lanes=args.lanes,
                 max_depth=args.max_depth,
+                uturn="numpyro",  # the same transitions as blackjax.nuts
             )
             for group in groups
         ]

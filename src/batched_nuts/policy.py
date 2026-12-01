@@ -161,7 +161,9 @@ class PooledStreaming:
     completed transitions draw together. `centering` (a `Centering`) also learns each
     effect's partial centering from all chains and moves every chain to the pooled chart
     when its trajectory ends; the jobs then need a starting chart (`Jobs.chart`), and
-    warmup returns the frozen one.
+    warmup returns the frozen one. The evidence must have doubled in every chain, not
+    only in the pool: each chain notes its completed transitions whenever an estimate
+    moves, and warmup waits until every warming chain has at least doubled that count.
     """
 
     tolerance: float = 1.1

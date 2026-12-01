@@ -7,13 +7,16 @@ transition, in which case the lane records its draw and begins the next transiti
 following iteration.  No lane ever waits for another.  A lane whose chain has all its
 draws is handed the next chain from a queue.
 
-The transition is the one of `blackjax.nuts`: multinomial sampling, biased progressive
-sampling between subtrees, uniform progressive sampling within a subtree, generalized
-U-turn checks of every balanced block of a subtree and of the whole trajectory after each
-doubling, and a divergence when the energy error exceeds 1000.  The random numbers are
-derived from the key of a transition in the same way and the leapfrog arithmetic is
-written in the same order, so the same key gives the same trajectory and the same draw
-(up to how the compiler rounds the arithmetic of the log density itself).
+The transition is the NUTS of Stan and `blackjax.nuts`: multinomial sampling, biased
+progressive sampling between subtrees, uniform progressive sampling within a subtree, and
+a divergence when the energy error exceeds 1000. Its U-turn criterion is Stan's by
+default (`uturn="stan"`): generalized U-turn checks of every balanced block of a subtree
+and of the whole trajectory after each doubling, each also across its middle. With
+`uturn="numpyro"` it is the criterion of NumPyro and `blackjax.nuts`, and since the
+random numbers are derived from the key of a transition in the same way and the leapfrog
+arithmetic is written in the same order, the same key then gives the same trajectory and
+the same draw as `blackjax.nuts` (up to how the compiler rounds the arithmetic of the log
+density itself).
 """
 
 from collections.abc import Callable
@@ -27,6 +30,9 @@ import numpy as np
 from batched_nuts.metric import MetricFactor, _apply, _momentum, _validate_factor, _velocity
 
 DIVERGENCE_THRESHOLD = 1000
+# Folded into a transition's key to draw its step-size factor; distinct from the
+# PooledStreaming warmup jitter's tag, so the two never share a random number.
+_STEP_JITTER_TAG = 0x51E7
 
 
 class Jobs(NamedTuple):
@@ -64,6 +70,11 @@ class Chain(NamedTuple):
     inverse_mass: Any
     data: Any  # the chain's slice of the data
     chart: Any = None  # the chain's chart (see `Jobs.chart`)
+    # The half-width j of the uniform factor in [1 - j, 1 + j] that multiplies the
+    # step size of each sampling transition; None (the default) for no jitter.
+    step_jitter: Any = None
+    # True: Stan's U-turn criterion (see `_advance`). None: that of `blackjax.nuts`.
+    uturn_stan: Any = None
 
 
 class Point(NamedTuple):
@@ -111,6 +122,9 @@ class Lane(NamedTuple):
     sub_momentum_sum: Any
     checkpoint_momentum: Any  # (max_depth, dim), see `_checkpoint_rows`
     checkpoint_sum: Any  # (max_depth, dim)
+    # With Stan's criterion, (max_depth, dim): the momentum of the leaf before each
+    # stored one (for leaf 0, the end of the trajectory the subtree extends).
+    checkpoint_previous: Any = None
 
 
 class Record(NamedTuple):
@@ -148,9 +162,15 @@ def _kinetic_energy(inverse_mass, momentum):
     return 0.5 * jnp.dot(inverse_mass * momentum, momentum)
 
 
-def _is_turning(inverse_mass, momentum_left, momentum_right, momentum_sum):
-    """The generalized U-turn criterion for a stretch of trajectory (or a stack of them)."""
+def _is_turning(inverse_mass, momentum_left, momentum_right, momentum_sum, stan=None):
+    """The generalized U-turn criterion for a stretch of trajectory (or a stack of them).
+
+    `momentum_sum` includes both ends. Stan compares the end velocities with that sum;
+    `blackjax.nuts` (from NumPyro) with the sum less half of each end (`stan` None).
+    """
     rho = momentum_sum - (momentum_right + momentum_left) / 2
+    if stan is not None:
+        rho = jnp.where(stan, momentum_sum, rho)
     turning_left = jnp.sum(_velocity(inverse_mass, momentum_left) * rho, axis=-1) <= 0
     turning_right = jnp.sum(_velocity(inverse_mass, momentum_right) * rho, axis=-1) <= 0
     return turning_left | turning_right
@@ -202,6 +222,38 @@ def _begin_doubling(lane: Lane) -> Lane:
     )
 
 
+def _transition_step(chain: Chain, lane: Lane):
+    """The step size of the lane's current transition.
+
+    With a step jitter j, the chain's step size times a factor uniform in [1 - j, 1 + j].
+    The factor is drawn from the transition's key folded with its own tag, so every
+    leapfrog step of a trajectory uses the same factor, the momentum and tree keys stay
+    those of `blackjax.nuts`, and the draws do not depend on the lane that runs them.
+    """
+    if chain.step_jitter is None:
+        return chain.step_size
+    key = jax.random.fold_in(jax.random.fold_in(chain.key, lane.draw), _STEP_JITTER_TAG)
+    dtype = jnp.result_type(chain.step_size)
+    factor = jax.random.uniform(key, (), dtype, -1.0, 1.0)
+    return chain.step_size * (1 + chain.step_jitter * factor)
+
+
+def _check_uturn(uturn):
+    """The `Chain.uturn_stan` of a `uturn` argument: True for "stan", None for "numpyro"."""
+    if uturn not in ("stan", "numpyro"):
+        raise ValueError('uturn must be "stan" or "numpyro".')
+    return True if uturn == "stan" else None
+
+
+def _check_step_jitter(step_jitter):
+    """None for no jitter, else the validated half-width (0 <= j < 1)."""
+    if isinstance(step_jitter, bool) or not np.isscalar(step_jitter):
+        raise TypeError("step_jitter must be a real number.")
+    if not (np.isfinite(step_jitter) and 0 <= step_jitter < 1):
+        raise ValueError("step_jitter must lie in [0, 1).")
+    return None if step_jitter == 0 else float(step_jitter)
+
+
 def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=False):
     """Take a leapfrog step, exposing the two proposal probabilities for warmup."""
     inverse_mass = chain.inverse_mass
@@ -209,7 +261,7 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     # One leapfrog step from the end of the trajectory that the current subtree extends.
     forward = lane.direction > 0
     start = _where(forward, lane.right, lane.left)
-    step_size = lane.direction * chain.step_size
+    step_size = lane.direction * _transition_step(chain, lane)
     momentum = start.momentum + step_size * 0.5 * start.grad
     position = start.position + step_size * _velocity(inverse_mass, momentum)
     logp, grad = jax.value_and_grad(logdensity)(position, *_density_inputs(chain))
@@ -250,9 +302,31 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     checkpoint_sum = lane.checkpoint_sum.at[last_row].set(
         jnp.where(even, sub_momentum_sum, lane.checkpoint_sum[last_row])
     )
+    stan = chain.uturn_stan
     block_sum = sub_momentum_sum - checkpoint_sum + checkpoint_momentum
-    block_turning = _is_turning(inverse_mass, checkpoint_momentum, momentum, block_sum)
+    block_turning = _is_turning(
+        inverse_mass, checkpoint_momentum, momentum, block_sum, stan
+    )
     rows = jnp.arange(max_depth)
+    checkpoint_previous = lane.checkpoint_previous
+    if stan is not None:
+        # Stan also checks each closing block of four or more leaves across the middle:
+        # its left half with the first leaf of its right half, and its right half with
+        # the last leaf of its left half. The right half of the block in row r is the
+        # block in row r + 1, which starts at the leaf after the left half's last one.
+        checkpoint_previous = checkpoint_previous.at[last_row].set(
+            jnp.where(even, start.momentum, checkpoint_previous[last_row])
+        )
+        half_momentum, half_sum, before_half = (
+            jnp.roll(table, -1, axis=0)
+            for table in (checkpoint_momentum, checkpoint_sum, checkpoint_previous)
+        )
+        left_extended = half_sum - checkpoint_sum + checkpoint_momentum
+        right_extended = sub_momentum_sum - half_sum + half_momentum + before_half
+        across = _is_turning(
+            inverse_mass, checkpoint_momentum, half_momentum, left_extended, True
+        ) | _is_turning(inverse_mass, before_half, momentum, right_extended, True)
+        block_turning = block_turning | (stan & across & (rows < last_row))
     sub_turning = jnp.any(block_turning & (first_row <= rows) & (rows <= last_row))
 
     num_leaves = lane.leaf + 1
@@ -274,8 +348,17 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     momentum_sum = lane.momentum_sum + sub_momentum_sum
     num_steps = lane.num_steps + num_leaves
     turning = sub_turning | _is_turning(
-        inverse_mass, left.momentum, right.momentum, momentum_sum
+        inverse_mass, left.momentum, right.momentum, momentum_sum, stan
     )
+    if stan is not None:
+        # The same two checks across the middle of the whole trajectory: the old part
+        # with the subtree's first leaf, and the subtree with the old part's near end.
+        far = _where(forward, lane.left, lane.right).momentum
+        first_leaf, near = checkpoint_momentum[0], checkpoint_previous[0]
+        across = _is_turning(
+            inverse_mass, far, first_leaf, lane.momentum_sum + first_leaf, True
+        ) | _is_turning(inverse_mass, near, momentum, sub_momentum_sum + near, True)
+        turning = turning | (stan & across)
     depth = lane.depth + 1
     ended = sub_done & (diverging | turning | (depth == max_depth))
 
@@ -305,6 +388,7 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
         sub_momentum_sum=sub_momentum_sum,
         checkpoint_momentum=checkpoint_momentum,
         checkpoint_sum=checkpoint_sum,
+        checkpoint_previous=checkpoint_previous,
     )
     probabilities = (
         jnp.where(first, 1.0, leaf_probability),
@@ -404,6 +488,8 @@ def _assign(logdensity, lanes: Lane, chains: Chain, take, job, jobs: Jobs, data)
             lambda table, old: choose(table[jobs.dataset], old), data, chains.data
         ),
         chart=None if jobs.chart is None else choose(jobs.chart, chains.chart),
+        step_jitter=chains.step_jitter,  # settings of the run, the same in every lane
+        uturn_stan=chains.uturn_stan,
     )
     taken = _start_lanes(logdensity, lanes, chains, jobs.position)
     return jax.vmap(_where)(take, taken, lanes), chains
@@ -436,8 +522,20 @@ def _compiled(logdensity: Callable, max_depth: int):
     return refill, loop
 
 
-def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None, chart=None):
-    """Lanes without chains (`chart`: the jobs' charts, whose row shape the lanes take)."""
+def _empty_lanes(
+    num_lanes,
+    dim,
+    dtype,
+    max_depth,
+    data,
+    metric=None,
+    chart=None,
+    step_jitter=None,
+    uturn_stan=True,
+):
+    """Lanes without chains (`chart`: the jobs' charts, whose row shape the lanes take;
+    `step_jitter`: None, or the run's sampling step jitter, see `_transition_step`;
+    `uturn_stan`: True for Stan's U-turn criterion, None for that of `blackjax.nuts`)."""
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
     table = jnp.zeros((max_depth, dim), dtype)
     index = jnp.int32(0)
@@ -463,6 +561,7 @@ def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None, chart=None
         sub_momentum_sum=vector,
         checkpoint_momentum=table,
         checkpoint_sum=table,
+        checkpoint_previous=None if uturn_stan is None else table,
     )
     initial_metric = (
         jax.tree.map(lambda x: jnp.asarray(x[0]), metric)
@@ -470,7 +569,9 @@ def _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric=None, chart=None
         else vector
     )
     row = None if chart is None else jnp.zeros(jnp.shape(chart)[1:], dtype)
-    chain = Chain(index, key, scalar, initial_metric, None, row)
+    jitter = None if step_jitter is None else jnp.asarray(step_jitter, dtype)
+    stan = None if uturn_stan is None else jnp.bool_(True)
+    chain = Chain(index, key, scalar, initial_metric, None, row, jitter, stan)
     chains = _repeat(chain, num_lanes)._replace(data=_chain_data(data, num_lanes))
     return _repeat(lane, num_lanes), chains
 
@@ -490,8 +591,21 @@ def _repeat(tree, n):
     return jax.tree.map(lambda x: jnp.broadcast_to(x, (n,) + jnp.shape(x)), tree)
 
 
-def _empty(num_lanes, dim, dtype, max_depth, buffer_size, data, metric=None, chart=None):
-    lanes, chains = _empty_lanes(num_lanes, dim, dtype, max_depth, data, metric, chart)
+def _empty(
+    num_lanes,
+    dim,
+    dtype,
+    max_depth,
+    buffer_size,
+    data,
+    metric=None,
+    chart=None,
+    step_jitter=None,
+    uturn_stan=True,
+):
+    lanes, chains = _empty_lanes(
+        num_lanes, dim, dtype, max_depth, data, metric, chart, step_jitter, uturn_stan
+    )
     index = jnp.int32(0)
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
     row = None if chart is None else jnp.zeros(jnp.shape(chart)[1:], dtype)
@@ -589,6 +703,8 @@ def sample(
     num_lanes: int | None = None,
     max_depth: int = 10,
     buffer_size: int | None = None,
+    step_jitter: float = 0.0,
+    uturn: str = "stan",
 ) -> Draws:
     """Draw `num_draws` samples with every chain in `jobs`.
 
@@ -601,8 +717,7 @@ def sample(
         `logdensity(position, chart)` or `logdensity(position, chart, data_slice)`.
     jobs
         The chains: keys, positions, step sizes and inverse mass diagonals or factors.
-        With a diagonal, transition `t` of a chain is the transition of
-        `blackjax.nuts` with the key `jax.random.fold_in(key, t)`.
+        Transition `t` of a chain uses the key `jax.random.fold_in(key, t)`.
     num_draws
         Draws per chain.
     data
@@ -620,7 +735,27 @@ def sample(
         How many finished transitions the batched loop may hold before it hands them to
         host memory.  The draws are returned as NumPy arrays and never accumulate on the
         device.  The default is `max(1024, 4 * num_lanes)`.
+    step_jitter
+        With `j > 0`, each transition multiplies the chain's step size by its own factor,
+        uniform in `[1 - j, 1 + j]` (as Stan's `stepsize_jitter`).  This breaks the
+        resonance in which a trajectory fails to detect its U-turn and grows to many
+        times its usual length, as on targets that are close to an isotropic Gaussian.
+        The default 0 draws no extra random numbers.
+    uturn
+        The U-turn criterion. "stan" (the default) is Stan's: besides the checks of every
+        balanced block of a subtree and of the whole trajectory, it checks each block of
+        four or more leaves, and the trajectory at each doubling, across the middle: the
+        first half with the first leaf of the second, and the second half with the last
+        leaf of the first. It compares the end velocities with the sum of all momenta.
+        "numpyro" is the criterion of NumPyro and `blackjax.nuts`, without the checks
+        across the middle and with half of each end's momentum left out of that sum;
+        with it and no jitter, transition `t` of a chain with a diagonal inverse mass
+        is the transition of `blackjax.nuts` with the key `fold_in(key, t)`. Without
+        the checks across the middle, a trajectory on a nearly isotropic target can
+        miss its U-turn at some step sizes and grow to many times its usual length.
     """
+    step_jitter = _check_step_jitter(step_jitter)
+    uturn_stan = _check_uturn(uturn)
     logdensity, queue = _prepare_queue(logdensity, jobs, data)
     data, shared_data = _prepare_data(data, queue)
     num_jobs, dim = queue.position.shape
@@ -653,7 +788,16 @@ def sample(
 
     refill, loop = _compiled(logdensity, max_depth)
     state, chains = _empty(
-        num_lanes, dim, dtype, max_depth, buffer_size, data, queue.inverse_mass, queue.chart
+        num_lanes,
+        dim,
+        dtype,
+        max_depth,
+        buffer_size,
+        data,
+        queue.inverse_mass,
+        queue.chart,
+        step_jitter,
+        uturn_stan,
     )
     next_job = num_iterations = num_evaluations = 0
     while True:

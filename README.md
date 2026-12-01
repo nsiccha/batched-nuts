@@ -36,11 +36,13 @@ belong to a different posterior: every chain names the slice of the data its log
 reads. This is what keeps a device busy in a simulation study with thousands of small
 posteriors.
 
-The transition follows `blackjax.nuts` 1.7.1 with velocity Verlet, at most 10 doublings,
-and a divergence threshold of 1000. With a diagonal inverse mass and the same random
-keys, it reproduces the trajectories and draws described in
-[what the tests show](#what-the-tests-show). For a correlated target, each chain can
-carry its own [compact metric factor](#correlated-metrics).
+The transition is the NUTS of Stan and `blackjax.nuts` 1.7.1 (multinomial sampling,
+velocity Verlet, at most 10 doublings, a divergence threshold of 1000) with
+[Stan's U-turn criterion](#the-u-turn-criterion) by default. With `uturn="numpyro"`, a
+diagonal inverse mass and the same random keys, it reproduces the trajectories and
+draws of `blackjax.nuts`, as described in [what the tests show](#what-the-tests-show).
+For a correlated target, each chain can carry its own
+[compact metric factor](#correlated-metrics).
 
 ## Usage
 
@@ -215,7 +217,13 @@ to a common factor, which the step size absorbs. The standard errors treat the
 chains as independent replicates: each chain keeps its own share of the pooled
 sums, so the errors include each chain's autocorrelation and grow when chains
 disagree. Early on, an estimate can barely change while still resting on a few
-trajectories per chain; its standard error keeps warmup going. In that round every
+trajectories per chain; its standard error keeps warmup going. The evidence must also
+have doubled in every chain, not only in the pool: each chain notes how many warmup
+transitions it has completed whenever an estimate moves, and warmup waits until every
+chain has at least doubled that count. With many chains the pooled evidence otherwise
+doubles in each early round because more chains report, mostly from the short
+trajectories that end first, and the estimates could look settled before some chains had
+completed a single transition. In the round warmup stops, every
 chain installs the final estimates and starts its first sampling transition from
 its current state, abandoning a warmup trajectory still in progress. All chains
 therefore start sampling in the same round, and `warmup` returns one step size and
@@ -360,6 +368,34 @@ correlated-Gaussian comparison of time to first draw, pooled effective sample
 size and gradient cost. It uses independent chains to estimate the variance of
 the pooled mean along the long axis of the Gaussian.
 
+## The U-turn criterion
+
+On a target that is close to an isotropic Gaussian, for example after whitening by a
+Laplace or Pathfinder fit, every direction oscillates with the same leapfrog period.
+At some step sizes the trajectory nearly returns to its start just when NUTS checks
+for a U-turn. NUTS checks every balanced block of a subtree and the whole trajectory
+after each doubling; Stan also checks each block of four or more leaves, and the
+trajectory at each doubling, across its middle: the first half with the first leaf of
+the second, and the second half with the last leaf of the first. That is the default
+(`uturn="stan"`). The criterion of NumPyro and `blackjax.nuts` (`uturn="numpyro"`) lacks
+the checks across the middle and can miss the U-turn: on a unit Gaussian in 12
+dimensions with step size 0.874 (a leapfrog period of 6.95 steps), its trajectories take
+31 leapfrog steps on average, against 5.1 with Stan's criterion, as with CmdStan 2.40.
+At step size 0.8 both take 6.0. Dual averaging can settle at such a step size.
+
+`step_jitter=j` on `sample` or `sample_batches` also multiplies the step size of every
+sampling transition by its own factor, uniform in `[1 - j, 1 + j]`, as Stan's
+`stepsize_jitter` does:
+
+```python
+draws = batched_nuts.sample(logdensity, fit.jobs, num_draws=250, data=data, step_jitter=0.2)
+```
+
+The factor comes from the transition's key, so the draws do not depend on the lane.
+Warmup transitions are not jittered. The default 0 draws no extra random numbers. With
+the NumPyro criterion on the same Gaussian, `step_jitter=0.2` gives 6.6 steps at 0.874
+and 7.8 at 0.8: no blow-up, at the price of some steps where there was no resonance.
+
 ## What you provide, and what the package leaves out
 
 - **Step size and mass matrix.** Every chain has a fixed step size and a fixed diagonal
@@ -380,10 +416,10 @@ the pooled mean along the long axis of the Gaussian.
 
 ## What the tests show
 
-`tests/test_blackjax.py` runs the same chains with `batched_nuts.sample` and with
-`jax.vmap` over `blackjax.nuts`, given the same keys, on three synthetic targets: normal
-distributions with scales from 0.1 to 3, Neal's funnel, and logistic regressions on
-simulated data. The chains are chosen to behave very differently: trajectories from 1 to
+`tests/test_blackjax.py` runs the same chains with `batched_nuts.sample` (with
+`uturn="numpyro"`) and with `jax.vmap` over `blackjax.nuts`, given the same keys, on
+three synthetic targets: normal distributions with scales from 0.1 to 3, Neal's funnel,
+and logistic regressions on simulated data. The chains are chosen to behave very differently: trajectories from 1 to
 255 leapfrog steps, U-turns, trajectories of the maximal length, and divergences. There
 are fewer lanes than chains, so lanes take over new chains and new datasets on the way.
 
@@ -401,6 +437,10 @@ are fewer lanes than chains, so lanes take over new chains and new datasets on t
   transitions there, and on the GPU the logistic regressions of the benchmark agree to
   9e-15 after 200.
 
+`tests/test_uturn.py` compares the default, Stan's U-turn criterion, with CmdStan 2.40
+on a 12-dimensional unit Gaussian at fixed step sizes 0.8, 0.874 and 0.88: the shares of
+trajectories with 3 and with 7 leapfrog steps agree within 0.03 (for example 0.488
+against CmdStan's 0.485 at 0.874, where the NumPyro criterion averages 31 steps).
 `tests/test_refill.py` checks that the draws of a chain do not depend on the number of
 lanes or on the size of the buffer, and `tests/test_distribution.py` checks the moments
 of the draws on two normal targets.
@@ -476,6 +516,9 @@ The sampling loop is in `src/batched_nuts/nuts.py`. The per-lane adaptation is i
 - [BlackJAX](https://github.com/blackjax-devs/blackjax), whose NUTS transition this
   package follows, and [NumPyro](https://github.com/pyro-ppl/numpyro), from which the
   iterative form of NUTS and its U-turn checks come.
+- [Stan](https://github.com/stan-dev/stan), whose U-turn criterion
+  (`src/stan/mcmc/hmc/nuts/base_nuts.hpp`) the default `uturn="stan"` follows, and whose
+  `stepsize_jitter` `step_jitter` mirrors.
 - A. Radul, B. Patton, D. Maclaurin, M. D. Hoffman and R. A. Saurous, "Automatically
   Batching Control-Intensive Programs for Modern Accelerators", MLSys 2020
   ([arXiv:1910.11141](https://arxiv.org/abs/1910.11141)), solve the same problem for
