@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.1.21
+
+`PooledStreaming` requires at least two chains, rejected before device setup rather
+than waiting forever for a finite cluster standard error. Excluded zero-weight
+observations contribute nothing even when their moments are NaN or infinite.
+
+Pooled warmup now retains each chain's centered moments under the same forgetting
+as the pooled estimates. Its uncertainty uses each chain's variance contribution
+about the current pooled mean, rather than accumulated distances from previous
+means. The position/score metric's uncertainty retains their paired covariance;
+proportional scores therefore cancel in the variance ratio. These corrections can
+change when pooled warmup stops. The estimator, forgetting schedule, tolerance and
+per-chain evidence-doubling condition are unchanged. Each lane stores one additional
+position/gradient-sized array for its moments. Sampling transition kernels are unchanged.
+
 ## 0.1.20
 
 `sample` returns empty host arrays immediately when the draw count or job count is

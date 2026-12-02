@@ -21,6 +21,7 @@ from batched_nuts import (
     warmup,
 )
 from batched_nuts.warmup import (
+    Moments,
     _initial,
     _own_sums,
     _pool_stream,
@@ -226,23 +227,35 @@ def test_standard_errors_treat_chains_as_clusters():
     spread[4] = steps[4] = 0.0
     fit = stats.fit._replace(
         own_weight=jnp.asarray(weight),
-        own_spread=jnp.asarray(spread),
+        own_moments=Moments(
+            jnp.zeros_like(spread),
+            jnp.asarray(spread / np.where(weight > 0, weight, 1)[:, None]),
+        ),
         own_reports=jnp.asarray(reports),
         own_steps=jnp.asarray(steps),
+        weight=jnp.full(n, weight.sum()),
+        moments=Moments(
+            jnp.zeros_like(spread),
+            jnp.broadcast_to(spread.sum(0) / weight.sum(), spread.shape),
+        ),
+        step_weight=jnp.full(n, reports.sum()),
+        inverse_step=jnp.full(n, steps.sum() / reports.sum()),
     )
     sums = jax.tree.map(lambda x: x.sum(axis=0), jax.vmap(_own_sums)(fit))
 
-    def relative(u, w):
-        k = 4  # contributing chains
+    def influences(u, w):
         ratio = u.sum(0) / w.sum()
-        residual = ((u - w.reshape((-1,) + (1,) * (u.ndim - 1)) * ratio) ** 2).sum(0)
-        return np.sqrt(k / (k - 1) * residual) / w.sum() / ratio
+        return (u / ratio - w.reshape((-1,) + (1,) * (u.ndim - 1))) / w.sum()
 
-    position, score = np.split(relative(spread, weight), 2)
-    step = 0.5 * relative(steps, reports)
+    def error(values):
+        k = 4  # contributing chains
+        return np.sqrt(k / (k - 1) * (values**2).sum(0))
+
+    position, score = np.split(influences(spread, weight), 2, axis=1)
+    step = 0.5 * error(influences(steps, reports))
     for estimator, scale in (
-        ("position", 0.5 * position),
-        ("position_score", 0.25 * np.sqrt(position**2 + score**2)),
+        ("position", 0.5 * error(position)),
+        ("position_score", 0.25 * error(position - score)),
         ("fixed", np.zeros(d)),
     ):
         expected = max(step, scale.max())

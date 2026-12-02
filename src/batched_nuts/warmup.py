@@ -175,7 +175,7 @@ class StreamFit(NamedTuple):
     metric_since: Any  # evidence clock when the metric last moved by tolerance or more
     step_since: Any  # step-size clock when the step size last did
     own_weight: Any  # this chain's evidence weight after forgetting
-    own_spread: Any  # its weighted contributions to the pooled position, gradient variances
+    own_moments: Moments  # this chain's centered moments, under the same forgetting
     own_reports: Any  # its trajectory ends after forgetting
     own_steps: Any  # its weighted contributions to inverse_step
     own_since: Any  # its completed warmup transitions when the estimates last moved
@@ -243,7 +243,7 @@ def _initial(
             none,
             none,
             none,
-            jnp.zeros_like(point.mean),
+            point,
             none,
             none,
             jnp.zeros((), jnp.int32),
@@ -576,34 +576,75 @@ def _pool_stream(fit, totals, policy, tolerance):
     return fit, held, change, keep, step_keep
 
 
+def _update_stream(fit, observation, weight, reports, implied, policy, tolerance):
+    """Update pooled and per-chain estimates from one round's evidence in each lane."""
+    # Excluded evidence must be an exact zero, including when its moments are nonfinite.
+    shift = jnp.where(weight > 0, observation.mean - fit.moments.mean, 0)
+    variance = jnp.where(weight > 0, observation.var, 0)
+    implied = jnp.where(reports, implied, 0)
+    totals = jax.lax.psum(
+        (weight, weight * shift, weight * (variance + shift**2), reports, implied),
+        "lanes",
+    )
+    fit, held, change, keep, step_keep = _pool_stream(fit, totals, policy, tolerance)
+    own_weight = keep * fit.own_weight + weight
+    share = weight / jnp.where(own_weight > 0, own_weight, 1)
+    fit = fit._replace(
+        own_weight=own_weight,
+        own_moments=_mix(fit.own_moments, observation, share),
+        own_reports=step_keep * fit.own_reports + reports,
+        own_steps=step_keep * fit.own_steps + implied,
+    )
+    return fit, held, change, step_keep
+
+
 def _own_sums(fit):
-    """This lane's terms of the cluster sums behind the standard errors (psum them)."""
-    u, w, y, r = fit.own_spread, fit.own_weight, fit.own_steps, fit.own_reports
+    """Squared cluster influences for log variances and inverse step (psum them).
+
+    Each chain's variance contribution is centered at the *current pooled* mean.
+    Subtract paired position/score influences before squaring to retain covariance.
+    """
+    w, r = fit.own_weight, fit.own_reports
+    own = fit.own_moments
+    spread = own.var + (own.mean - fit.moments.mean) ** 2
+    relative = jnp.where(
+        w > 0,
+        w * (spread - fit.moments.var) / (fit.weight * fit.moments.var),
+        0,
+    )
+    position, score = jnp.split(relative, 2)
+    step = jnp.where(
+        r > 0,
+        (fit.own_steps - r * fit.inverse_step) / (fit.step_weight * fit.inverse_step),
+        0,
+    )
     one = jnp.ones((), w.dtype)
     return (
-        (u, w, u * u, u * w, w * w, jnp.where(w > 0, one, 0)),
-        (y, r, y * y, y * r, r * r, jnp.where(r > 0, one, 0)),
+        (position**2, (position - score) ** 2, jnp.where(w > 0, one, 0)),
+        (step**2, jnp.where(r > 0, one, 0)),
     )
 
 
-def _relative_error(total, weight, squares, cross, weights, clusters):
-    """Relative standard error of sum(U_i) / sum(W_i) with the chains i as clusters."""
-    mean = total / weight
-    residual = jnp.maximum(squares - 2 * mean * cross + mean**2 * weights, 0)
-    return jnp.sqrt(clusters / (clusters - 1) * residual) / (weight * mean)
+def _cluster_error(squares, clusters):
+    """Cluster standard error, undefined until two chains have contributed."""
+    return jnp.where(
+        clusters > 1,
+        jnp.sqrt(clusters / jnp.maximum(clusters - 1, 1) * squares),
+        jnp.nan,
+    )
 
 
 def _standard_error(sums, policy):
     """The larger of the largest standard error of a pooled coordinate's log scale and
     that of the log step size (nan until two chains have contributed)."""
     metric, step = sums
-    error = 0.5 * _relative_error(*step)
+    error = 0.5 * _cluster_error(*step)
     if policy.estimator != "fixed":
-        position, score = jnp.split(_relative_error(*metric), 2)
+        position, paired, clusters = metric
         if policy.estimator == "position":
-            scale = 0.5 * position
+            scale = 0.5 * _cluster_error(position, clusters)
         else:
-            scale = 0.25 * jnp.sqrt(position**2 + score**2)
+            scale = 0.25 * _cluster_error(paired, clusters)
         error = jnp.maximum(error, jnp.max(scale))
     return error
 
@@ -685,15 +726,21 @@ def _pool_centering(centering, fit, old, proposal, chart, reports, keep, toleran
     both = jnp.concatenate((index, index + dim))
     rescale = jnp.exp(2 * jnp.concatenate((factor, -factor)))
     m, c = location.ravel(), old.centering.ravel()
-    mean = fit.moments.mean
-    mean = mean.at[index].set(target.ravel() * m + (mean[index] - c * m) * jnp.exp(factor))
-    mean = mean.at[index + dim].multiply(jnp.exp(-factor))
+
+    def move_moments(moments):
+        mean = moments.mean
+        mean = mean.at[index].set(
+            target.ravel() * m + (mean[index] - c * m) * jnp.exp(factor)
+        )
+        mean = mean.at[index + dim].multiply(jnp.exp(-factor))
+        return Moments(mean, moments.var.at[both].multiply(rescale))
+
     fit = fit._replace(
-        moments=Moments(mean, fit.moments.var.at[both].multiply(rescale)),
+        moments=move_moments(fit.moments),
         prior=fit.prior.at[index].add(2 * factor),
         log_metric=fit.log_metric.at[index].add(2 * factor),
         metric_lag=fit.metric_lag.at[index].add(2 * factor),
-        own_spread=fit.own_spread.at[both].multiply(rescale),
+        own_moments=move_moments(fit.own_moments),
         centering=target,
         centering_lag=centering_lag,
         location=location,
@@ -824,28 +871,16 @@ def _stream_step(
         alpha = symmetric_sum / rec.num_integration_steps
 
     weight = jnp.where(warming, observation.weight, 0).astype(dtype)
-    shift = observation.moments.mean - fit.moments.mean
     reports = warming & ended
     implied = (1 - alpha) / ((1 - target) * chain.step_size**2)
-    totals = jax.lax.psum(
-        (
-            weight,
-            weight * shift,
-            weight * (observation.moments.var + shift**2),
-            reports.astype(dtype),
-            jnp.where(reports, implied, 0),
-        ),
-        "lanes",
-    )
-    fit, held, change, keep, step_keep = _pool_stream(
-        fit._replace(tree=tree), totals, policy, schedule.tolerance
-    )
-    # Each chain's own share of the pooled sums gives the estimates' standard errors.
-    fit = fit._replace(
-        own_weight=keep * fit.own_weight + weight,
-        own_spread=keep * fit.own_spread + weight * (observation.moments.var + shift**2),
-        own_reports=step_keep * fit.own_reports + reports.astype(dtype),
-        own_steps=step_keep * fit.own_steps + jnp.where(reports, implied, 0),
+    fit, held, change, step_keep = _update_stream(
+        fit._replace(tree=tree),
+        observation.moments,
+        weight,
+        reports.astype(dtype),
+        implied,
+        policy,
+        schedule.tolerance,
     )
     if centering is not None:
         fit, settled, chart_change = _pool_centering(
@@ -1295,6 +1330,10 @@ def _check_centering(centering, queue):
 
 def _check_streaming(diagonal, structured, queue, width, n_jobs, acceptance, restart_dual):
     """PooledStreaming fits one diagonal for every chain from one shared dataset."""
+    if n_jobs < 2:
+        raise ValueError(
+            "PooledStreaming requires at least two chains for standard errors."
+        )
     if structured is not None or isinstance(queue.inverse_mass, MetricFactor):
         raise ValueError("PooledStreaming fits a diagonal metric; omit structured factors.")
     default = DiagonalAdaptation()

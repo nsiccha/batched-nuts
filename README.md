@@ -187,7 +187,7 @@ The last column always records final step-size calibration.
 
 ### Pooled streaming warmup
 
-When every chain targets the same posterior and starts near it, for example from
+When at least two chains target the same posterior and start near it, for example from
 draws of a fitted initializer, the chains can share one warmup. Set
 `PooledStreaming()`:
 
@@ -214,9 +214,12 @@ stayed within a factor `tolerance` (default 1.1) of its own lagged value while i
 evidence at least doubled, and two standard errors of each must lie within that
 factor. For the metric the factor applies to the coordinate scales, the change up
 to a common factor, which the step size absorbs. The standard errors treat the
-chains as independent replicates: each chain keeps its own share of the pooled
-sums, so the errors include each chain's autocorrelation and grow when chains
-disagree. Early on, an estimate can barely change while still resting on a few
+chains as independent replicates: each chain keeps its own centered moments under
+the same forgetting, and its variance contribution is centered at the current
+pooled mean. The position/score estimator retains the covariance of their paired
+contributions. These errors account for variation between chains without treating
+successive observations within a chain as independent. Early on, an estimate can
+barely change while still resting on a few
 trajectories per chain; its standard error keeps warmup going. The evidence must also
 have doubled in every chain, not only in the pool: each chain notes how many warmup
 transitions it has completed whenever an estimate moves, and warmup waits until every

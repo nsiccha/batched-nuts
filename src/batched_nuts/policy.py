@@ -153,7 +153,8 @@ class PooledStreaming:
     within a factor `tolerance` of its own lagged value while its evidence at least
     doubled, and its two standard errors (chains as independent clusters) are within
     that factor: for the metric, its coordinate scales (the change up to a common
-    factor); and the step size. `jitter` > 0 gives each warmup trajectory its own
+    factor); and the step size. At least two chains are required.
+    `jitter` > 0 gives each warmup trajectory its own
     log-normal step size about the shared estimate. `synchronize` > 0 scales the step
     size of a chain's next warmup trajectory by `exp(-synchronize * z)`, where `z` is its
     number of completed warmup transitions standardized across the warming chains and
