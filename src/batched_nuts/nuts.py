@@ -21,6 +21,7 @@ density itself).
 
 from collections.abc import Callable
 from functools import lru_cache, partial
+from operator import index
 from typing import Any, NamedTuple
 
 import jax
@@ -645,11 +646,29 @@ def _prepare_data(data, queue, *, lower=False):
         ):
             return data, None
         row = int(indices[0])
-        # Leave out-of-bounds indexing to the existing device gather.
-        if not all(-x.shape[0] <= row < x.shape[0] for x in jax.tree.leaves(data)):
-            return data, None
         data = jax.tree.map(lambda x: x[row], data)
     return None, data if lower else jax.device_put(data)
+
+
+def _dataset_indices(indices, data, num_jobs):
+    """Validate indices before an int32 conversion or device gather can alter them."""
+    indices = np.asarray(indices)
+    if indices.shape != (num_jobs,):
+        raise ValueError("jobs.dataset must have one index per job.")
+    if not np.issubdtype(indices.dtype, np.integer):
+        raise TypeError("jobs.dataset must contain integer indices.")
+    if indices.size:
+        low, high = int(indices.min()), int(indices.max())
+        limits = np.iinfo(np.int32)
+        if low < limits.min or high > limits.max:
+            raise ValueError("jobs.dataset indices must fit in int32.")
+    for leaf in jax.tree.leaves(data):
+        shape = np.shape(leaf)
+        if not shape:
+            raise ValueError("Indexed data leaves must have a leading dataset axis.")
+        if indices.size and (low < -shape[0] or high >= shape[0]):
+            raise ValueError("jobs.dataset indices must be in bounds for every data leaf.")
+    return np.asarray(indices, np.int32)
 
 
 def _prepare_queue(logdensity, jobs, data):
@@ -667,7 +686,9 @@ def _prepare_queue(logdensity, jobs, data):
         logdensity = _without_data(logdensity)
         dataset = np.zeros(num_jobs, np.int32)
     else:
-        dataset = None if jobs.dataset is None else np.asarray(jobs.dataset, np.int32)
+        dataset = (
+            None if jobs.dataset is None else _dataset_indices(jobs.dataset, data, num_jobs)
+        )
     # The queue stays in host memory; the device only ever sees the chains in the lanes.
     queue = Jobs(
         key=np.asarray(jax.random.key_data(jobs.key)),
@@ -719,18 +740,19 @@ def sample(
         The chains: keys, positions, step sizes and inverse mass diagonals or factors.
         Transition `t` of a chain uses the key `jax.random.fold_in(key, t)`.
     num_draws
-        Draws per chain.
+        Draws per chain, a nonnegative integer fitting in int32. Zero returns empty
+        host arrays without evaluating the density or allocating device buffers.
     data
         With no `jobs.dataset`, every chain samples `logdensity(position, data)`.
         With one index per job, each array leaf has a leading dataset axis and
         chain j reads its indexed row. If all indices agree, the row is shared.
         Shared data is a runtime argument independent of the number of lanes.
     num_lanes
-        How many chains run at the same time.  The default is all of them.  With fewer
-        lanes than chains, a lane that has finished a chain takes the next one.
+        A positive integer: how many chains run at the same time. The default is all
+        of them. With fewer lanes than chains, a finished lane takes the next chain.
     max_depth
-        The largest number of doublings of a trajectory (at most `2**max_depth - 1`
-        leapfrog steps per transition).
+        The largest number of doublings of a trajectory, between 1 and 30 (at most
+        `2**max_depth - 1` leapfrog steps per transition).
     buffer_size
         How many finished transitions the batched loop may hold before it hands them to
         host memory.  The draws are returned as NumPy arrays and never accumulate on the
@@ -756,8 +778,17 @@ def sample(
     """
     step_jitter = _check_step_jitter(step_jitter)
     uturn_stan = _check_uturn(uturn)
+    num_draws = index(num_draws)
+    if not 0 <= num_draws <= np.iinfo(np.int32).max:
+        raise ValueError("num_draws must be nonnegative and fit in int32.")
+    max_depth = index(max_depth)
+    if not 1 <= max_depth <= 30:
+        raise ValueError("max_depth must be between 1 and 30.")
+    if num_lanes is not None:
+        num_lanes = index(num_lanes)
+        if num_lanes < 1:
+            raise ValueError("num_lanes must be positive.")
     logdensity, queue = _prepare_queue(logdensity, jobs, data)
-    data, shared_data = _prepare_data(data, queue)
     num_jobs, dim = queue.position.shape
     dtype = queue.position.dtype
     num_lanes = num_jobs if num_lanes is None else min(num_lanes, num_jobs)
@@ -775,6 +806,10 @@ def sample(
         num_iterations=0,
         num_evaluations=0,
     )
+    if num_draws == 0 or num_jobs == 0:
+        return draws
+
+    data, shared_data = _prepare_data(data, queue)
 
     def collect(state):
         """Move the finished transitions from the record buffer to `draws`."""

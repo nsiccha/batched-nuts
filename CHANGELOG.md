@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.20
+
+`sample` returns empty host arrays immediately when the draw count or job count is
+zero, without evaluating the density or preparing device data and buffers. Previously
+a zero draw count still started transitions and eventually failed while collecting
+draws into an empty result. A nonpositive explicit `num_lanes` now raises `ValueError`
+instead of allowing a nonempty queue with zero lanes to loop forever. Draw counts must
+be nonnegative integers fitting in int32, and `max_depth` must be between 1 and 30,
+matching the depth range already required by streaming and warmup. Invalid counts and
+depths are rejected before allocation or compilation. Sampling kernels are unchanged.
+
+Explicit `Jobs.dataset` indices are validated before conversion to int32 or device
+gathers. All entry points now reject fractional, overflowing, incorrectly shaped or
+out-of-bounds indices instead of silently truncating, wrapping or clipping them and
+sampling another dataset. Every indexed data leaf must have a leading dataset axis.
+Valid negative indices retain their usual indexing meaning, and omitting `dataset`
+still shares the entire data tree.
+
 ## 0.1.19
 
 **The default U-turn criterion is now Stan's**, so default draws change. Besides the
