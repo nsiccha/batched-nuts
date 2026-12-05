@@ -193,6 +193,10 @@ class StreamFit(NamedTuple):
 # Weights of pooled evidence grow as (evidence clock)**_FORGETTING, so the estimate at
 # clock t gives the first half of its evidence a weight of 2**-(_FORGETTING + 1).
 _FORGETTING = 1.0
+# A trajectory tests one step size. However completely it was accepted, it implies a step
+# size at most _STEP_GROWTH times its own: full acceptance would imply an infinite one,
+# and the first trajectories of chains that start far out are accepted in full.
+_STEP_GROWTH = 4.0
 
 
 class Adaptation(NamedTuple):
@@ -488,6 +492,16 @@ def _start_stream(stats, take):
     return stats._replace(fit=fit)
 
 
+def _implied_inverse_step(acceptance, step, target):
+    """`1 / step**2` at which a trajectory's acceptance would have met the target.
+
+    `1 - acceptance` is taken to grow with the square of the step size. The implied step
+    size is at most `_STEP_GROWTH` times the trajectory's own.
+    """
+    rejected = jnp.maximum(1 - acceptance, (1 - target) / _STEP_GROWTH**2)
+    return rejected / ((1 - target) * step**2)
+
+
 def _forget(count, new):
     """Clock after `new` units, and the factor by which older weights are kept."""
     total = count + new
@@ -541,15 +555,19 @@ def _pool_stream(fit, totals, policy, tolerance):
 
     # Each estimate is compared with its lagged value. It has settled once that change
     # stayed below the tolerance while its evidence at least doubled: a first estimate,
-    # or one that moved, restarts the count from the current clock.
+    # or one that moved, restarts the count from the current clock and the lagged value
+    # from the estimate itself. A lagged value that kept its history would hold the
+    # estimates of a transient against the settled one for a multiple of its length.
     limit = jnp.log(tolerance)
     half = 0.5 * (log_metric - metric_lag)
     metric_change = jnp.max(half) - jnp.min(half)
     step_change = jnp.abs(log_step - step_lag)
     moved = ~(jnp.isfinite(metric_change) & (metric_change < limit)) | (fit.count == 0)
     metric_since = jnp.where(some & moved, count, fit.metric_since)
+    metric_lag = jnp.where(some & moved, log_metric, metric_lag)
     moved = ~(defined & (step_change < limit)) | (fit.step_count == 0)
     step_since = jnp.where(ended & moved, step_count, fit.step_since)
+    step_lag = jnp.where(ended & moved, log_step, step_lag)
     change = jnp.maximum(metric_change, step_change)
     held = (
         (metric_since > 0)
@@ -718,6 +736,7 @@ def _pool_centering(centering, fit, old, proposal, chart, reports, keep, toleran
     limit = jnp.log(tolerance)
     moved = some & ((change >= limit) | (old.step_count == 0))
     step_since = jnp.where(moved, fit.step_count, fit.step_since)
+    centering_lag = jnp.where(moved, target, centering_lag)
 
     # In chart c an effect coordinate is c mu + z s**c: moving to c' scales its spread by
     # s**(c' - c) and its score by the inverse.
@@ -872,7 +891,7 @@ def _stream_step(
 
     weight = jnp.where(warming, observation.weight, 0).astype(dtype)
     reports = warming & ended
-    implied = (1 - alpha) / ((1 - target) * chain.step_size**2)
+    implied = _implied_inverse_step(alpha, chain.step_size, target)
     fit, held, change, step_keep = _update_stream(
         fit._replace(tree=tree),
         observation.moments,

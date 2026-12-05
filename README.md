@@ -187,9 +187,9 @@ The last column always records final step-size calibration.
 
 ### Pooled streaming warmup
 
-When at least two chains target the same posterior and start near it, for example from
-draws of a fitted initializer, the chains can share one warmup. Set
-`PooledStreaming()`:
+When at least two chains target the same posterior, the chains can share one warmup.
+It is shortest when they start near the posterior, for example from draws of a fitted
+initializer. Set `PooledStreaming()`:
 
 ```python
 schedule = batched_nuts.PooledStreaming()
@@ -204,7 +204,10 @@ trajectories update one shared step size: each reports the step size it used and
 its acceptance statistic. The estimate is the step size at which mean acceptance
 would meet `target_acceptance` if `1 - acceptance` grows with the square of the step
 size, as it does for small leapfrog steps; at that step size it holds whatever the
-exponent. Older evidence is down-weighted as more arrives: at any moment, the first
+exponent. A trajectory implies a step size at most four times its own, however
+completely it was accepted: full acceptance would imply an infinite one, and the first
+trajectories of chains that start far out are accepted in full. Older evidence is
+down-weighted as more arrives: at any moment, the first
 half of the evidence carries a quarter of the weight. Each chain installs the current
 estimates when its own trajectory ends, so a metric never changes inside a
 trajectory.
@@ -212,7 +215,10 @@ trajectory.
 Warmup stops in the first round in which both estimates have settled. Each must have
 stayed within a factor `tolerance` (default 1.1) of its own lagged value while its
 evidence at least doubled, and two standard errors of each must lie within that
-factor. For the metric the factor applies to the coordinate scales, the change up
+factor. An estimate that moves by that factor or more starts again: its evidence
+count from the current clock and its lagged value from the estimate itself, so the
+estimates of a transient are not held against the settled one.
+For the metric the factor applies to the coordinate scales, the change up
 to a common factor, which the step size absorbs. The standard errors treat the
 chains as independent replicates: each chain keeps its own centered moments under
 the same forgetting, and its variance contribution is centered at the current

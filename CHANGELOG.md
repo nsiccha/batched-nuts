@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.1.22
+
+`PooledStreaming` no longer needs the chains to start near the posterior. On a
+50-dimensional Gaussian with the metric fixed and 16 chains started up to eight
+standard deviations out, warmup stopped after 34,000 transitions a chain and 12.7
+million gradients; from starts near the target it took 2 to 18 transitions (12 seeds).
+From the far starts it now stops after 12 to 38 transitions a chain (12 seeds) at the
+same step size, with at most 26 divergent transitions instead of 5,404. Two changes:
+
+- A trajectory implies a step size at most four times its own. A trajectory accepted
+  in full implied an infinite one, and the first trajectories of chains that start far
+  out are accepted in full: the pooled step size went from 0.38 to 1.6e7 and needed
+  about 300 transitions a chain, nearly all divergent, to return. Once the chains are
+  in place the cap lowers the step size by 0.15% on that example.
+- An estimate that moves by the tolerance or more restarts its lagged value from
+  itself, as it already restarted its evidence count. The lagged value averaged the
+  estimate over the whole evidence clock, so the estimates of the transient were held
+  against the settled one: the step size was within 4% of its final value after 1,000
+  transitions a chain, and the test first passed after 34,000. This applies to the
+  step size, the metric and the pooled centering.
+
+The second change also ends warmup earlier from starts near the target when the metric
+is adapted: on that example after 3 to 20 transitions a chain instead of 17 to 46 (12
+seeds). The errors of the metric's log coordinate scales then have a standard deviation
+of at most 0.036 over the 50 coordinates (before at most 0.010), so two of them stay
+inside the tolerance of 1.1. The kept draws take the same 7 leapfrog steps each; their
+mean acceptance lies between 0.775 and 0.846 instead of 0.790 and 0.819. With the metric
+fixed the stop is unchanged (2 to 17 transitions, before 2 to 18). The forgetting
+schedule, tolerance, standard errors and per-chain evidence-doubling condition are
+unchanged. Sampling transition kernels are unchanged.
+
 ## 0.1.21
 
 `PooledStreaming` requires at least two chains, rejected before device setup rather

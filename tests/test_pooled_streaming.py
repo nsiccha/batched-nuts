@@ -22,6 +22,7 @@ from batched_nuts import (
 )
 from batched_nuts.warmup import (
     Moments,
+    _implied_inverse_step,
     _initial,
     _own_sums,
     _pool_stream,
@@ -212,6 +213,73 @@ def test_settling_needs_the_evidence_to_double_without_a_large_change():
     assert not held and float(keep) == float(step_keep) == 1.0
     for a, b in zip(jax.tree.leaves(again), jax.tree.leaves(fit), strict=True):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+def test_an_estimate_that_moved_restarts_its_lagged_value():
+    """After a move the step size is compared with itself from that round on. A lagged
+    value that kept the earlier estimates held this one back until long after the clock
+    had doubled."""
+    n, d = 2, 2
+    stats = batched_stream_state(n, d, np.ones((n, d)), np.full(n, 0.5))
+    fit = jax.tree.map(lambda x: x[0], stats.fit)
+    policy = DiagonalAdaptation(estimator="fixed")
+    still = (1.0, jnp.zeros(2 * d), jnp.ones(2 * d))
+    for _ in range(6):
+        fit, held, *_ = _pool_stream(fit, (*still, 1.0, jnp.asarray(4.0)), policy, 1.1)
+    assert held
+    fit, held, change, *_ = _pool_stream(fit, (*still, 1.0, jnp.asarray(4e4)), policy, 1.1)
+    assert not held and change > np.log(1.1)
+    assert float(fit.step_since) == float(fit.step_count) == 7.0
+    np.testing.assert_allclose(fit.step_lag, fit.log_step)
+    # Every later trajectory reports the estimate itself, so it does not change again.
+    for clock in range(8, 15):
+        fit, held, change, *_ = _pool_stream(
+            fit, (*still, 1.0, fit.inverse_step), policy, 1.1
+        )
+        assert float(change) < 1e-12
+        assert bool(held) == (clock >= 14)
+
+
+def test_a_trajectory_implies_at_most_four_times_its_own_step_size():
+    """A trajectory accepted in full would imply an infinite step size. The first
+    trajectories of chains that start far out are accepted in full, and the pooled
+    estimate went from 0.38 to 1.6e7 on them."""
+    step, target = 0.5, 0.8
+    np.testing.assert_allclose(_implied_inverse_step(0.5, step, target), 0.5 / (0.2 * 0.25))
+    for accepted in (1.0, 1 - 1e-12, 0.99):
+        np.testing.assert_allclose(
+            _implied_inverse_step(accepted, step, target), 1 / (4 * step) ** 2
+        )
+    assert _implied_inverse_step(0.98, step, target) > 1 / (4 * step) ** 2
+
+
+def test_chains_that_start_far_out_settle_on_the_same_step_size():
+    """Starts up to eight standard deviations out, in 50 dimensions with the metric
+    fixed. Their first trajectories are accepted in full. Before 0.1.22 the pooled step
+    size went from 0.38 to 1.6e7 on them, and warmup stopped after 34,000 transitions a
+    chain and 12.7 million gradients; from starts near the target it took 4 to 9."""
+    n, d = 16, 50
+    scales = np.exp(np.linspace(-1.0, 1.0, d))
+
+    def target(q):
+        return -0.5 * jnp.sum((q / scales) ** 2)
+
+    def run(position):
+        jobs = Jobs(
+            jax.random.split(jax.random.key(0), n),
+            position,
+            np.full(n, d**-0.25),
+            np.ones((n, d)),
+        )
+        fixed = DiagonalAdaptation(estimator="fixed")
+        return warmup(target, jobs, diagonal=fixed, schedule=PooledStreaming(), max_depth=6)
+
+    rng = np.random.default_rng(0)
+    far = run(3.0 * rng.standard_normal((n, d)))
+    near = run(scales * rng.standard_normal((n, d)))
+    assert far.num_transitions.max() < 200
+    assert far.num_divergences.sum() < 100
+    assert abs(np.log(far.jobs.step_size[0] / near.jobs.step_size[0])) < 0.15
 
 
 def test_standard_errors_treat_chains_as_clusters():

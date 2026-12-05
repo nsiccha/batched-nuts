@@ -149,11 +149,13 @@ class PooledStreaming:
     Every round, the trajectories that end in any chain update moments of positions and
     gradients pooled about the common mean, and an estimate of the step size at which mean
     acceptance meets the target; each chain installs the current estimates when its own
-    trajectory ends. Warmup stops in the first round in which each estimate has stayed
-    within a factor `tolerance` of its own lagged value while its evidence at least
-    doubled, and its two standard errors (chains as independent clusters) are within
-    that factor: for the metric, its coordinate scales (the change up to a common
-    factor); and the step size. At least two chains are required.
+    trajectory ends. A trajectory implies a step size at most four times its own. Warmup
+    stops in the first round in which each estimate has stayed within a factor
+    `tolerance` of its own lagged value while its evidence at least doubled, and its two
+    standard errors (chains as independent clusters) are within that factor: for the
+    metric, its coordinate scales (the change up to a common factor); and the step size.
+    An estimate that moves by that factor or more restarts the evidence count and the
+    lagged value. At least two chains are required.
     `jitter` > 0 gives each warmup trajectory its own
     log-normal step size about the shared estimate. `synchronize` > 0 scales the step
     size of a chain's next warmup trajectory by `exp(-synchronize * z)`, where `z` is its
