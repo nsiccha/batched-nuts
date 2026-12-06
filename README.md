@@ -251,7 +251,10 @@ many warmup transitions it has completed whenever an estimate moves, and warmup 
 until every such chain has at least doubled that count. With many chains the pooled evidence otherwise
 doubles in each early round because more chains report, mostly from the short
 trajectories that end first, and the estimates could look settled before some chains had
-completed a single transition. In the round warmup stops, every
+completed a single transition. Each count is kept on its estimate's own clock: the
+metric's from the start of warmup, the step size's from when its evidence last began.
+Step-size evidence dropped because the chains' median moved is not asked to double
+again. In the round warmup stops, every
 chain installs the final estimates and starts its first sampling transition from
 its current state, abandoning a warmup trajectory still in progress. All chains
 therefore start sampling in the same round, and `warmup` returns one step size and

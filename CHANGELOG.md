@@ -1,5 +1,44 @@
 # Changelog
 
+## 0.1.24
+
+`PooledStreaming` warmup ends when the chains' median step size moves late in warmup.
+Warmup waits until each pooled chain has at least doubled the warmup transitions it had
+completed when an estimate last moved. When the chains' median own step size moves by a
+factor of four, the step-size evidence is dropped and its evidence clock starts again
+from zero, but each chain's count still ran from the start of warmup: a restart after a
+chain's thousandth transition asked it for a thousand more. When the chains' own step
+sizes wander, as with few chains and noisy acceptance statistics, another restart came
+first, and warmup did not end. Now each chain's count for the step size (and, with a
+`Centering`, the chart) runs from its completed transitions when the step-size evidence
+last began. Its count for the metric still runs from the start of warmup, as the
+metric's evidence clock does. Without such a restart nothing changes.
+
+Such restarts also happen early in warmup, whenever the chains' own step sizes start a
+factor of four or more from where they settle; there warmup now stops sooner. On a
+6-dimensional Gaussian with the metric adapted, 32 chains and a first step size about
+ten times too small (6 seeds), warmup stopped after 98 to 178 gradient rounds and now
+after 89 to 127. The step size is 0.94 to 1.02 (before 0.95 to 1.02) and the sampling
+acceptance 0.80 to 0.82 (unchanged), while the spread of the metric's errors in the
+log coordinate scales is 0.018 to 0.046 (before 0.011 to 0.016). In three of the six,
+1 to 3 chains whose own step size had just fallen below a quarter of the shared one took
+the shared values 1 to 5 rounds after the others; before, all chains stopped together.
+
+On a stand-in for NUTS trajectories with three chains (acceptance `0.8^((step /
+best)^2)` plus normal noise with standard deviation 0.2, clamped to [0, 1]; 1% of
+trajectories rejected outright; lengths uniform in 1 to `2^depth - 1` leapfrog steps),
+0.1.23 had not ended warmup after 20,000 rounds with trajectory ends, about 8,600
+transitions a chain. In 14,859 of those rounds every other test of the stop passed.
+Now warmup ends after 24 to 27 transitions a chain. Over 60 random stand-in cases (2 to
+16 chains, noise standard deviation 0 to 0.2), warmup ends in the same round as before
+in 39, earlier in 21 and later in none. The longest went from 4,051 rounds to 36: 2
+chains, about 2,100 transitions each before and 20 now. The final step size is as close
+to the stand-in's `best` as before: the median absolute log ratio is 0.04 in both, the
+largest 0.28 in both.
+
+`StreamFit.own_since` is replaced by `own_metric_since` and `own_step_since`, with
+`own_start`, the chain's completed transitions when the step-size evidence last began.
+
 ## 0.1.23
 
 `PooledStreaming` follows a wrong first step size within tens of transitions, and chains

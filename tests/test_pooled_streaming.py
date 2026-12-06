@@ -26,6 +26,7 @@ from batched_nuts.warmup import (
     _implied_inverse_step,
     _initial,
     _lane_median,
+    _own_clocks,
     _own_sums,
     _pool_stream,
     _progress,
@@ -89,10 +90,14 @@ def test_chains_share_one_metric_and_step_size_that_fit_the_target():
     np.testing.assert_array_equal(fit.jobs.step_size, fit.jobs.step_size[0])
     shape = 0.5 * (np.log(metric[0]) - 2 * np.log(SCALES))
     assert shape.max() - shape.min() < 0.2  # coordinate scales up to a common factor
-    # Every chain stops in the same round, so every chain spent the same gradients.
+    # The pooled chains stop in the same round, so they spent the same gradients. A
+    # chain whose own step size has just fallen below a quarter of the shared one (two
+    # trajectories rejected outright) warms on with its own and takes the shared values
+    # once it no longer is: over seeds 5 to 10, up to 3 of the 32, 1 to 5 rounds later.
     spent = fit.num_evaluations.sum(axis=1)
-    assert fit.num_evaluations.shape == (n, 1) and (spent == spent[0]).all()
-    assert spent[0] < 1000  # far less than one per-chain AdaptiveWindows window
+    assert fit.num_evaluations.shape == (n, 1)
+    assert (spent > spent.min()).sum() <= n // 8
+    assert spent.max() < 1000  # far less than one per-chain AdaptiveWindows window
     draws = sample(gaussian, fit.jobs, 200, max_depth=6)
     assert abs(draws.acceptance_rate.mean() - 0.8) < 0.08
 
@@ -402,6 +407,54 @@ def test_a_chain_that_leaves_takes_its_step_size_evidence_with_it():
     for field in (none.step_weight, none.step_count, none.own_reports, none.own_steps):
         np.testing.assert_array_equal(field, 0.0)
     np.testing.assert_array_equal(none.inverse_step, fit.inverse_step)
+
+
+def test_each_chains_count_starts_again_with_the_step_size_evidence():
+    """Warmup waits until each pooled chain has doubled its completed transitions since
+    an estimate last moved. The step-size clock starts again when its evidence is
+    dropped because the chains' median moved by a factor of four, and so does each
+    chain's count for it. In 0.1.23 that count ran from the start of warmup: a restart
+    after a chain's thousandth transition asked it for a thousand more. With three chains
+    whose acceptance statistics were noisy (standard deviation 0.2), another restart
+    always came first, and warmup did not end in 20,000 rounds."""
+    n = 3
+    own = jax.vmap(_own_clocks, axis_name="lanes")
+    old = batched_stream_state(n, 2, np.ones((n, 2)), np.full(n, 0.5)).fit._replace(
+        metric_since=jnp.full(n, 1.0), step_since=jnp.full(n, 500.0)
+    )
+    step_moved = old._replace(step_since=jnp.full(n, 2.0))
+    done = jnp.asarray([1000, 990, 1010], jnp.int32)
+    ended, nobody = jnp.asarray([True, False, True]), jnp.zeros(n, bool)
+
+    def still_short(fit, done):  # a later round in which nothing moved or ended
+        return np.asarray(own(fit, fit, done, nobody, nobody)[1])
+
+    # Without a restart a chain's count runs from the start of warmup.
+    fit, short = own(step_moved, old, done, ended, nobody)
+    np.testing.assert_array_equal(fit.own_step_since, [1001, 990, 1011])
+    np.testing.assert_array_equal(fit.own_start, 0)
+    assert short.all()
+    assert still_short(fit, 2 * fit.own_step_since - 1).all()
+    assert not still_short(fit, 2 * fit.own_step_since).any()
+
+    # After a restart it runs from the chain's total then: two more transitions here.
+    fit, short = own(step_moved, old, done, ended, ~nobody)
+    np.testing.assert_array_equal(fit.own_start, done)
+    np.testing.assert_array_equal(fit.own_step_since, [1001, 990, 1011])
+    assert short.all()
+    assert still_short(fit, done + 1).all()
+    assert not still_short(fit, done + 2).any()
+    # A count from before the restart does not carry over.
+    assert not still_short(fit._replace(own_step_since=jnp.full(n, 900)), done + 2).any()
+
+    # The metric's evidence does not start again, so neither does its count.
+    metric_moved = fit._replace(metric_since=fit.metric_since + 1.0)
+    later, short = own(metric_moved, fit, done + 5, nobody, nobody)
+    np.testing.assert_array_equal(later.own_metric_since, done + 5)
+    np.testing.assert_array_equal(later.own_start, done)
+    assert short.all()
+    assert still_short(later, 2 * (done + 5) - 1).all()
+    assert not still_short(later, 2 * (done + 5)).any()
 
 
 def test_standard_errors_treat_chains_as_clusters():

@@ -178,7 +178,9 @@ class StreamFit(NamedTuple):
     own_moments: Moments  # this chain's centered moments, under the same forgetting
     own_reports: Any  # its trajectory ends after forgetting
     own_steps: Any  # its weighted contributions to inverse_step
-    own_since: Any  # its completed warmup transitions when the estimates last moved
+    own_metric_since: Any  # its completed warmup transitions when the metric last moved
+    own_step_since: Any  # and when the step size (or, with a Centering, the chart) did
+    own_start: Any  # and when the step-size evidence last began: its step-size clock's zero
     own_step: Any  # this chain's own 1 / step**2, from its own latest trajectories
     anchor: Any  # the chains' median log own 1 / step**2 when the step evidence began
     settled: Any  # the pooled estimates have settled: chains with far smaller steps warm on
@@ -260,6 +262,8 @@ def _initial(
             point,
             none,
             none,
+            jnp.zeros((), jnp.int32),
+            jnp.zeros((), jnp.int32),
             jnp.zeros((), jnp.int32),
             jnp.exp(-2 * log_step),
             -2 * log_step,
@@ -870,6 +874,35 @@ def _progress(completed, warming):
     return jnp.where(positive, jnp.clip(z, -2, 2), 0)
 
 
+def _own_clocks(fit, old, done, ended, restart):
+    """Note this chain's completed warmup transitions when an estimate moves, and say
+    whether it has yet to at least double them (and complete two) on that estimate's
+    own clock. Inside the vmap over lanes; the moves are lane 0's (see _first_lane).
+
+    `old` is the fit before this round, `done` the chain's completed transitions before
+    it, and `restart` whether this round dropped all step-size evidence
+    (_drop_step_evidence). The metric's evidence clock runs from the start of warmup, so
+    its count is the chain's total. The step size's clock starts again with its evidence,
+    so its count runs from the chain's total then, `own_start`: transitions whose
+    evidence was dropped are not asked to double again. With a Centering the chart is on
+    the step-size clock.
+    """
+    metric_moved, step_moved = _first_lane(
+        (fit.metric_since != old.metric_since, fit.step_since != old.step_since)
+    )
+    completed = done + ended
+    start = jnp.where(restart, done, fit.own_start)
+    metric_since = jnp.where(metric_moved, completed, fit.own_metric_since)
+    step_since = jnp.where(step_moved, completed, fit.own_step_since)
+    short = (completed < 2 * jnp.maximum(metric_since, 1)) | (
+        completed - start < 2 * jnp.maximum(step_since - start, 1)
+    )
+    fit = fit._replace(
+        own_metric_since=metric_since, own_step_since=step_since, own_start=start
+    )
+    return fit, short
+
+
 def _tuned(chain, stats, centering):
     """The chain with the step size, metric and (with a Centering) chart in `stats`."""
     chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
@@ -1003,14 +1036,9 @@ def _stream_step(
     # mostly from the short trajectories that end first, and the estimates can look
     # settled before some chains have completed a single transition. So each chain
     # notes its completed transitions whenever an estimate moves, and warmup waits until
-    # every warming chain has at least doubled that count (and completed two).
-    moved = (fit.metric_since != stats.fit.metric_since) | (
-        fit.step_since != stats.fit.step_since
-    )
-    completed = stats.transitions[0] + ended
-    own_since = jnp.where(_first_lane(moved), completed, fit.own_since)
-    fit = fit._replace(own_since=own_since)
-    behind = pooled & (completed < 2 * jnp.maximum(own_since, 1))
+    # every pooled chain has at least doubled that count (see _own_clocks).
+    fit, short = _own_clocks(fit, stats.fit, stats.transitions[0], ended, restart)
+    behind = pooled & short
     stable &= jax.lax.psum(behind.astype(jnp.int32), "lanes") == 0
     # Once the estimates have settled they stay. The pooled chains take them in that
     # round, and so does a chain whose own step size is larger: a step size smaller than
