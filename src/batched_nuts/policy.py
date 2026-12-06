@@ -148,25 +148,32 @@ class PooledStreaming:
 
     Every round, the trajectories that end in any chain update moments of positions and
     gradients pooled about the common mean, and an estimate of the step size at which mean
-    acceptance meets the target; each chain installs the current estimates when its own
-    trajectory ends. A trajectory implies a step size at most four times its own. Warmup
+    acceptance meets the target; each chain installs the current metric when its own
+    trajectory ends. A trajectory implies a step size at most four times its own. While
+    it warms up each chain runs its own step size, an average of what its own latest
+    trajectories implied, and the pooled estimates take the evidence of the chains whose
+    own step size is within a factor of four of the chains' median. Warmup
     stops in the first round in which each estimate has stayed within a factor
     `tolerance` of its own lagged value while its evidence at least doubled, and its two
     standard errors (chains as independent clusters) are within that factor: for the
     metric, its coordinate scales (the change up to a common factor); and the step size.
     An estimate that moves by that factor or more restarts the evidence count and the
-    lagged value. At least two chains are required.
+    lagged value. The chains that are pooled then take the shared estimates and start
+    sampling, and so does a chain whose own step size is larger. A chain whose own step
+    size is less than a quarter of the shared one keeps warming up with its own and takes
+    them, unchanged, in the round in which it no longer is. At least two chains are
+    required.
     `jitter` > 0 gives each warmup trajectory its own
-    log-normal step size about the shared estimate. `synchronize` > 0 scales the step
+    log-normal step size about the chain's own. `synchronize` > 0 scales the step
     size of a chain's next warmup trajectory by `exp(-synchronize * z)`, where `z` is its
     number of completed warmup transitions standardized across the warming chains and
     clipped to [-2, 2]: chains further along take smaller steps, so the chains' counts of
     completed transitions draw together. `centering` (a `Centering`) also learns each
     effect's partial centering from all chains and moves every chain to the pooled chart
     when its trajectory ends; the jobs then need a starting chart (`Jobs.chart`), and
-    warmup returns the frozen one. The evidence must have doubled in every chain, not
-    only in the pool: each chain notes its completed transitions whenever an estimate
-    moves, and warmup waits until every warming chain has at least doubled that count.
+    warmup returns the frozen one. The evidence must have doubled in every pooled chain,
+    not only in the pool: each chain notes its completed transitions whenever an estimate
+    moves, and warmup waits until every pooled chain has at least doubled that count.
     """
 
     tolerance: float = 1.1

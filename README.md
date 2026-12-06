@@ -209,10 +209,29 @@ completely it was accepted: full acceptance would imply an infinite one, and the
 trajectories of chains that start far out are accepted in full. Older evidence is
 down-weighted as more arrives: at any moment, the first
 half of the evidence carries a quarter of the weight. Each chain installs the current
-estimates when its own trajectory ends, so a metric never changes inside a
+metric when its own trajectory ends, so a metric never changes inside a
 trajectory.
 
-Warmup stops in the first round in which both estimates have settled. Each must have
+While it warms up, each chain runs its own step size: an average of the `1 / step**2`
+its own trajectories implied, in which the latest counts three quarters. A trajectory
+rejected outright halves the chain's step size and one accepted in full raises it by a
+factor 1.8, so a chain follows a step size that is wrong by a factor of 1,000 in either
+direction within about twenty of its trajectories. The shared estimate pools the
+evidence of the chains whose own step size is within a factor of four of the chains'
+median. A chain elsewhere, for example one that is still in a place which needs a much
+smaller step size, is left out and takes its evidence with it. A trajectory rejected
+outright asks for less than half its own step size, whatever that is, so once a fifth
+of the trajectories are rejected outright a mean over all chains falls without limit.
+Step-size evidence from before the chains' median moved by a factor of four is dropped
+as well: it says nothing about step sizes that far from its own.
+
+Warmup stops for the pooled chains in the first round in which both estimates have
+settled; they take the shared metric and step size and start sampling. So does a chain
+that is not pooled because its own step size is larger: a step size smaller than its
+own is safe. A chain whose own step size is less than a quarter of the shared one keeps
+warming up with its own, and takes the shared values, unchanged, in the round in which
+it no longer is. `warmup` returns when every chain has taken them; in `sample_batches`
+the other chains' draws do not wait for it. Each estimate must have
 stayed within a factor `tolerance` (default 1.1) of its own lagged value while its
 evidence at least doubled, and two standard errors of each must lie within that
 factor. An estimate that moves by that factor or more starts again: its evidence
@@ -227,9 +246,9 @@ contributions. These errors account for variation between chains without treatin
 successive observations within a chain as independent. Early on, an estimate can
 barely change while still resting on a few
 trajectories per chain; its standard error keeps warmup going. The evidence must also
-have doubled in every chain, not only in the pool: each chain notes how many warmup
-transitions it has completed whenever an estimate moves, and warmup waits until every
-chain has at least doubled that count. With many chains the pooled evidence otherwise
+have doubled in every chain that is pooled, not only in the pool: each chain notes how
+many warmup transitions it has completed whenever an estimate moves, and warmup waits
+until every such chain has at least doubled that count. With many chains the pooled evidence otherwise
 doubles in each early round because more chains report, mostly from the short
 trajectories that end first, and the estimates could look settled before some chains had
 completed a single transition. In the round warmup stops, every
@@ -241,13 +260,13 @@ settle, it keeps going. In `sample_batches`, `max_rounds` or closing the iterato
 ends it; `warmup` does not return.
 
 `jitter` (default 0) gives each warmup trajectory its own log-normal step size about
-the shared estimate, with that standard deviation in the log step size. The estimate
+the chain's own, with that standard deviation in the log step size. The estimate
 attributes each acceptance statistic to the step size that produced it. Sampling
 uses the shared estimate without jitter.
 
 `synchronize` (default 0) instead gives the chains that are further along smaller
-steps. When a chain's warmup trajectory ends, its next one uses the shared step size
-times `exp(-synchronize * z)`. Here `z` is the chain's number of completed warmup
+steps. When a chain's warmup trajectory ends, its next one uses the chain's own step
+size times `exp(-synchronize * z)`. Here `z` is the chain's number of completed warmup
 transitions, standardized over the warming chains and clipped to [-2, 2]. A smaller
 step makes the next trajectory longer, so a chain that has completed more transitions
 than the others completes its next one later, and the chains' counts draw together.

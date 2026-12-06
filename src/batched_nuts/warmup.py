@@ -179,6 +179,9 @@ class StreamFit(NamedTuple):
     own_reports: Any  # its trajectory ends after forgetting
     own_steps: Any  # its weighted contributions to inverse_step
     own_since: Any  # its completed warmup transitions when the estimates last moved
+    own_step: Any  # this chain's own 1 / step**2, from its own latest trajectories
+    anchor: Any  # the chains' median log own 1 / step**2 when the step evidence began
+    settled: Any  # the pooled estimates have settled: chains with far smaller steps warm on
     # With a Centering, per effect (groups.shape), on the step-size clock; else None.
     chart: Any = None  # this lane's chart
     centering: Any = None  # the pooled chart to install
@@ -195,8 +198,15 @@ class StreamFit(NamedTuple):
 _FORGETTING = 1.0
 # A trajectory tests one step size. However completely it was accepted, it implies a step
 # size at most _STEP_GROWTH times its own: full acceptance would imply an infinite one,
-# and the first trajectories of chains that start far out are accepted in full.
+# and the first trajectories of chains that start far out are accepted in full. The same
+# factor says which evidence is pooled: that of chains whose own step size is within it
+# of the chains' median, taken while that median stayed within it of where it was.
 _STEP_GROWTH = 4.0
+# A warming chain runs its own step size: an average of the 1 / step**2 its trajectories
+# implied, in which the latest counts _OWN_GAIN. A trajectory then moves the chain's step
+# size by a factor between 0.5 (rejected outright) and 1.8 (accepted in full).
+_OWN_GAIN = 0.75
+_BISECTIONS = 32  # of the range of the chains' values, for their median
 
 
 class Adaptation(NamedTuple):
@@ -251,6 +261,9 @@ def _initial(
             none,
             none,
             jnp.zeros((), jnp.int32),
+            jnp.exp(-2 * log_step),
+            -2 * log_step,
+            jnp.zeros((), jnp.bool_),
         )
         if chart is not None:  # PooledStreaming with a Centering
             empty = jnp.zeros_like(chart)
@@ -467,10 +480,13 @@ def _start_stream(stats, take):
     """Start the pooled estimates from the chains in `take` (batched stats).
 
     The initial metric and step size are the geometric means of the chains' own, and
-    the pooled moments start, with zero weight, at the mean starting point.
+    the pooled moments start, with zero weight, at the mean starting point. Each chain
+    starts with its own step size.
     """
     fit = stats.fit
     n = jnp.sum(take)
+    own = jnp.log(fit.own_step)
+    anchor = jnp.nanmedian(jnp.where(take, own, jnp.nan))
 
     def mean(x):
         rows = take.reshape((-1,) + (1,) * (x.ndim - 1))
@@ -485,6 +501,7 @@ def _start_stream(stats, take):
         metric_lag=prior,
         log_step=log_step,
         step_lag=log_step,
+        anchor=jnp.broadcast_to(anchor, own.shape),
     )
     if fit.chart is not None:
         chart = mean(fit.chart)
@@ -592,6 +609,42 @@ def _pool_stream(fit, totals, policy, tolerance):
         step_since=step_since,
     )
     return fit, held, change, keep, step_keep
+
+
+def _lane_median(values, take):
+    """The median of `values` over the lanes in `take`, by bisection with psums over lanes
+    (the lower of the two middle values when their number is even)."""
+    limits = jnp.finfo(values.dtype)
+    low = jax.lax.pmin(jnp.where(take, values, limits.max), "lanes")
+    high = jax.lax.pmax(jnp.where(take, values, limits.min), "lanes")
+    half = 0.5 * jax.lax.psum(take.astype(values.dtype), "lanes")
+    for _ in range(_BISECTIONS):
+        middle = 0.5 * (low + high)
+        below = jax.lax.psum((take & (values <= middle)).astype(values.dtype), "lanes")
+        low, high = (
+            jnp.where(below >= half, low, middle),
+            jnp.where(below >= half, middle, high),
+        )
+    return high
+
+
+def _drop_step_evidence(fit, leave, restart):
+    """Take out of the pooled step-size evidence what the chains in `leave` contributed,
+    or all of it (`restart`, the same in every pooling lane); those chains hold none."""
+    weight, steps = jax.lax.psum(
+        (jnp.where(leave, fit.own_reports, 0), jnp.where(leave, fit.own_steps, 0)),
+        "lanes",
+    )
+    left = jnp.maximum(fit.step_weight - weight, 0)
+    total = fit.step_weight * fit.inverse_step - steps
+    some = (left > 0) & (total > 0) & (weight > 0)
+    return fit._replace(
+        inverse_step=jnp.where(some, total / jnp.where(some, left, 1), fit.inverse_step),
+        step_weight=jnp.where(restart, 0, left),
+        step_count=jnp.where(restart, 0, fit.step_count),
+        own_reports=jnp.where(leave | restart, 0, fit.own_reports),
+        own_steps=jnp.where(leave | restart, 0, fit.own_steps),
+    )
 
 
 def _update_stream(fit, observation, weight, reports, implied, policy, tolerance):
@@ -889,30 +942,56 @@ def _stream_step(
         symmetric_sum += 2 * jax.nn.sigmoid(-jnp.abs(delta))
         alpha = symmetric_sum / rec.num_integration_steps
 
-    weight = jnp.where(warming, observation.weight, 0).astype(dtype)
     reports = warming & ended
     implied = _implied_inverse_step(alpha, chain.step_size, target)
+    # Each warming chain runs its own step size, which follows what its own trajectories
+    # imply by a constant factor a trajectory. The pooled estimates take the evidence of
+    # the chains whose own step size is within _STEP_GROWTH of the chains' median: a
+    # chain elsewhere (one still in a place that needs much smaller steps) would set
+    # every chain's step size, since a trajectory rejected outright asks for less than
+    # half its own, whatever that is. Step-size evidence from before that median moved
+    # by the factor is dropped: it says nothing about step sizes that far from its own.
+    settled = fit.settled
+    pooling = warming & ~settled
+    usable = reports & jnp.isfinite(implied) & (implied > 0)
+    own_step = jnp.where(
+        usable, (1 - _OWN_GAIN) * fit.own_step + _OWN_GAIN * implied, fit.own_step
+    )
+    log_own = jnp.log(own_step)
+    reach = 2 * jnp.log(jnp.asarray(_STEP_GROWTH, dtype))
+    middle = _first_lane(_lane_median(log_own, pooling))
+    agree = jnp.abs(log_own - middle) <= reach
+    restart = pooling & (jnp.abs(middle - fit.anchor) > reach)
+    before = _drop_step_evidence(
+        fit._replace(
+            tree=tree, own_step=own_step, anchor=jnp.where(restart, middle, fit.anchor)
+        ),
+        pooling & ~agree,
+        restart,
+    )
+    pooled = pooling & agree
+    weight = jnp.where(pooled, observation.weight, 0).astype(dtype)
     fit, held, change, step_keep = _update_stream(
-        fit._replace(tree=tree),
+        before,
         observation.moments,
         weight,
-        reports.astype(dtype),
+        (reports & pooled).astype(dtype),
         implied,
         policy,
         schedule.tolerance,
     )
     if centering is not None:
-        fit, settled, chart_change = _pool_centering(
+        fit, chart_held, chart_change = _pool_centering(
             centering,
             fit,
-            stats.fit,
+            before,
             lane.proposal,
             chain.chart,
-            reports,
+            reports & pooled,
             step_keep,
             schedule.tolerance,
         )
-        held = held & settled
+        held = held & chart_held
         change = jnp.maximum(change, chart_change)
     error = _standard_error(jax.lax.psum(_own_sums(fit), "lanes"), policy)
     # Settled: no change beyond the tolerance while the evidence doubled, and estimates
@@ -931,14 +1010,21 @@ def _stream_step(
     completed = stats.transitions[0] + ended
     own_since = jnp.where(_first_lane(moved), completed, fit.own_since)
     fit = fit._replace(own_since=own_since)
-    behind = warming & (completed < 2 * jnp.maximum(own_since, 1))
+    behind = pooled & (completed < 2 * jnp.maximum(own_since, 1))
     stable &= jax.lax.psum(behind.astype(jnp.int32), "lanes") == 0
+    # Once the estimates have settled they stay. The pooled chains take them in that
+    # round, and so does a chain whose own step size is larger: a step size smaller than
+    # its own is safe. A chain whose own step size is smaller than the shared one by more
+    # than _STEP_GROWTH keeps warming with its own, and takes them once it no longer is.
+    fit = _where(settled, stats.fit._replace(tree=fit.tree, own_step=fit.own_step), fit)
     # The same installed estimates and the same decision in every lane (see _first_lane).
     stable, step, metric = _first_lane(
         (stable, jnp.exp(fit.log_step), jnp.exp(fit.log_metric))
     )
-    freeze = warming & stable
-    jittered = step  # the next warmup trajectory's step size
+    joins = log_own + 2 * jnp.log(step) <= reach
+    freeze = warming & (stable | settled) & (pooled | joins)
+    fit = fit._replace(settled=settled | (pooling & stable))
+    jittered = own_step**-0.5  # the chain's next warmup trajectory's step size
     if schedule.synchronize > 0:
         completed = (stats.transitions[0] + ended).astype(dtype)
         jittered = jittered * jnp.exp(-schedule.synchronize * _progress(completed, warming))

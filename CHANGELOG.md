@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.1.23
+
+`PooledStreaming` follows a wrong first step size within tens of transitions, and chains
+that need another step size no longer hold up or mislead the others. Until now every
+warming chain used the one pooled step size, a mean of the `1 / step**2` that the
+trajectories implied. Two examples, each with the metric fixed, 16 chains and 3 seeds:
+
+- A first step size 1,000 times too small, on a 50-dimensional Gaussian with the chains
+  in place. The pooled mean climbs only in proportion to its evidence clock. 0.1.21
+  stopped after 86 to 209 transitions a chain. 0.1.22, in which a trajectory implies at
+  most four times its own step size, stopped after 2,120 to 2,251 (1.04 to 1.08 million
+  gradients). Now 24 to 34 transitions (16,512 to 18,464 gradients). From a first step
+  size 100 times too large: 14 to 25 transitions.
+- Some chains start in a place that needs a step size 100 times smaller: a
+  20-dimensional standard normal whose other coordinates are 100 times narrower where
+  the first is below -3. A trajectory rejected outright asks for 0.45 times its own step
+  size, whatever that is, and ends after one leapfrog step, so such a chain reports far
+  more often than the others. In 0.1.22, with one such chain the others warmed up for
+  719 to 2,958 transitions each (none: 5 to 12); with four, for 6,531 to 7,981 (1.3 to
+  1.5 million gradients); with eight, two of the three seeds stopped at the narrow
+  part's step size, 0.008 instead of 0.74. Now the others stop after 2 to 10 transitions
+  in every one of these cases, at a step size of 0.74 to 0.81 (none in the narrow part:
+  0.75 to 0.78); the chains from the narrow part take the same step size after 14 to
+  166 transitions, and all chains together spend 1,459 to 12,961 gradients.
+  When most chains start in the narrow part, the pool is theirs. With 9 or 12 of the 16
+  there, one seed of three still stops at the narrow part's step size, after 18 to 44
+  transitions a chain. The other seeds, and all three with 15 of 16 there, stop at 0.74
+  to 0.76 after 166 to 650 transitions a chain, when those chains have left it.
+
+Three changes:
+
+- Each warming chain runs its own step size: an average of the `1 / step**2` its own
+  trajectories implied, in which the latest counts three quarters. A trajectory rejected
+  outright halves the chain's step size, one accepted in full raises it by a factor 1.8.
+- The pooled step size and metric take the evidence of the chains whose own step size is
+  within a factor of four of the chains' median. A chain that leaves this range takes
+  its step-size evidence with it, and step-size evidence from before the median moved by
+  a factor of four is dropped.
+- Warmup ends for the pooled chains when the pooled estimates have settled, and for a
+  chain whose own step size is larger than theirs: a step size smaller than its own is
+  safe. A chain whose own step size is less than a quarter of the shared one keeps
+  warming up with its own, and takes the shared step size and metric, unchanged, in the
+  round in which it no longer is. In `sample_batches` the other chains' draws do not
+  wait for it. `warmup` returns when every chain has taken the shared values, so it does
+  not return while a chain stays where it needs a much smaller step size.
+
+What else changes for a caller:
+
+- `num_transitions`, `num_evaluations` and the freeze rounds of `on_warmup` events can
+  differ between chains. They are equal when every chain was pooled.
+- `jitter` and `synchronize` now scale the chain's own step size, not the pooled one.
+- With the chains in place and a suitable first step size, warmup on the first example
+  stops after 2 to 6 transitions a chain (before 2 to 8), at a step size of 0.335 to
+  0.377 (before 0.356 to 0.370): a chain's own step size moves by up to a factor 1.8
+  from one trajectory to the next, so the pooled evidence is spread over more step
+  sizes. In the second example without a chain in the narrow part, 0 to 6 warmup
+  transitions were divergent (before 1 to 3).
+- With 1,024 chains in place on the first example (3 seeds): with the metric fixed, up
+  to 75 warmup transitions of a run were divergent (before none). With the metric
+  adapted as well, warmup stops after 7 to 24 transitions a chain (before 2 to 12), a
+  median of 132 gradients a chain (before 86), at a step size of 0.6185 to 0.6240
+  (before 0.6012 to 0.6184).
+
 ## 0.1.22
 
 `PooledStreaming` no longer needs the chains to start near the posterior. On a

@@ -22,8 +22,10 @@ from batched_nuts import (
 )
 from batched_nuts.warmup import (
     Moments,
+    _drop_step_evidence,
     _implied_inverse_step,
     _initial,
+    _lane_median,
     _own_sums,
     _pool_stream,
     _progress,
@@ -282,6 +284,126 @@ def test_chains_that_start_far_out_settle_on_the_same_step_size():
     assert abs(np.log(far.jobs.step_size[0] / near.jobs.step_size[0])) < 0.15
 
 
+def test_a_first_step_size_far_too_small_is_followed_within_tens_of_transitions():
+    """Chains in place whose first step size is 1,000 times too small, in 50 dimensions
+    with the metric fixed. A pooled mean of the implied 1 / step**2 climbs only in
+    proportion to its evidence clock: 0.1.21 stopped after 86 to 209 transitions a chain
+    here, and 0.1.22, whose trajectories imply at most four times their own step size,
+    after 2,120 to 2,251. Each chain now runs its own step size, which a trajectory
+    accepted in full raises by a factor 1.8."""
+    n, d = 16, 50
+    scales = np.exp(np.linspace(-1.0, 1.0, d))
+
+    def target(q):
+        return -0.5 * jnp.sum((q / scales) ** 2)
+
+    def run(step):
+        position = scales * np.random.default_rng(0).standard_normal((n, d))
+        jobs = Jobs(
+            jax.random.split(jax.random.key(0), n),
+            position,
+            np.full(n, step),
+            np.ones((n, d)),
+        )
+        fixed = DiagonalAdaptation(estimator="fixed")
+        return warmup(target, jobs, diagonal=fixed, schedule=PooledStreaming(), max_depth=6)
+
+    small, large, near = run(1e-3 * d**-0.25), run(1e2 * d**-0.25), run(d**-0.25)
+    assert small.num_transitions.max() < 60
+    assert large.num_transitions.max() < 60
+    for fit in (small, large):
+        assert abs(np.log(fit.jobs.step_size[0] / near.jobs.step_size[0])) < 0.15
+
+
+def test_a_chain_that_needs_another_step_size_does_not_hold_up_the_others():
+    """A 20-dimensional standard normal whose other coordinates are 100 times narrower
+    where the first is below -3. Seven chains start in place, one in the narrow part.
+    Until 0.1.23 every warming chain used the pooled step size, a mean over all
+    trajectory ends. The chain in the narrow part rejected at the others' step size and
+    reported after every leapfrog step: with 16 chains the others warmed up for 719 to
+    2,958 transitions each (3 seeds), without such a chain for 5 to 12."""
+    n, d, draws = 8, 20, 200
+
+    def target(q):
+        narrow = jax.nn.sigmoid(40.0 * (-q[0] - 3.0))
+        return -0.5 * jnp.sum(q**2) - 0.5 * 1e4 * narrow * jnp.sum(q[1:] ** 2)
+
+    position = np.random.default_rng(2).standard_normal((n, d))
+    position[:, 0] = np.abs(position[:, 0])
+    position[0, 0] = -5.0
+    position[0, 1:] *= 0.01
+    jobs = Jobs(
+        jax.random.split(jax.random.key(2), n),
+        position,
+        np.full(n, d**-0.25),
+        np.ones((n, d)),
+    )
+    fixed = DiagonalAdaptation(estimator="fixed")
+    options = dict(diagonal=fixed, schedule=PooledStreaming(), max_depth=8)
+    fit = warmup(target, jobs, **options)
+    spent = fit.num_evaluations[:, 0]
+    assert (spent[1:] == spent[1]).all() and spent[1] < 200  # the others stop together
+    assert spent[0] > 2 * spent[1]  # the chain from the narrow part warms on
+    # It takes the others' step size once its own is at least a quarter of it.
+    np.testing.assert_array_equal(fit.jobs.step_size, fit.jobs.step_size[0])
+    assert 0.55 < fit.jobs.step_size[0] < 0.95
+    # In the stream the others draw meanwhile: the draws of sample() from warmup()'s jobs.
+    reference = sample(target, fit.jobs, draws, max_depth=8)
+    ends = spent[:, None] + reference.num_integration_steps.cumsum(axis=1)
+    events, early = [], 0
+    for batch in sample_batches(
+        target, jobs, on_warmup=events.extend, max_rounds=int(spent[0]) + 100,
+        rounds_per_batch=97, buffer_size=48, **options,
+    ):  # fmt: skip
+        r, rounds = batch.records, batch.completion_rounds
+        keep = r.draw < draws
+        job, draw = r.job[keep], r.draw[keep]
+        np.testing.assert_allclose(
+            r.position[keep], reference.position[job, draw], atol=1e-10
+        )
+        np.testing.assert_array_equal(rounds[keep], ends[job, draw])
+        early += int(((r.job > 0) & (rounds < spent[0])).sum())
+    assert early > 100
+    frozen = {e.job: e.round for e in events if e.frozen}
+    assert frozen == {job: int(spent[job]) for job in range(n)}
+
+
+def test_the_median_over_lanes_counts_only_the_lanes_taken():
+    median = jax.vmap(_lane_median, axis_name="lanes")
+    values = jnp.asarray([3.0, -1.0, 10.0, 0.5, 7.0, 100.0])
+    take = jnp.asarray([True, True, True, True, True, False])
+    np.testing.assert_allclose(median(values, take), 3.0, atol=1e-6)
+    # The lower of the two middle values when their number is even.
+    np.testing.assert_allclose(median(values, take.at[4].set(False)), 0.5, atol=1e-6)
+    np.testing.assert_allclose(median(values, ~take), 100.0)
+
+
+def test_a_chain_that_leaves_takes_its_step_size_evidence_with_it():
+    n = 4
+    stats = batched_stream_state(n, 2, np.ones((n, 2)), np.full(n, 0.5))
+    reports, steps = np.array([2.0, 3.0, 1.0, 4.0]), np.array([4.0, 9.0, 50.0, 8.0])
+    fit = stats.fit._replace(
+        own_reports=jnp.asarray(reports),
+        own_steps=jnp.asarray(steps),
+        step_weight=jnp.full(n, reports.sum()),
+        inverse_step=jnp.full(n, steps.sum() / reports.sum()),
+        step_count=jnp.full(n, 40.0),
+    )
+    drop = jax.vmap(_drop_step_evidence, axis_name="lanes")
+    nobody = jnp.zeros(n, bool)
+    left = drop(fit, nobody.at[2].set(True), nobody)
+    np.testing.assert_allclose(left.step_weight, 9.0)
+    np.testing.assert_allclose(left.inverse_step, 21.0 / 9.0)
+    np.testing.assert_array_equal(left.own_reports, [2.0, 3.0, 0.0, 4.0])
+    np.testing.assert_array_equal(left.own_steps, [4.0, 9.0, 0.0, 8.0])
+    np.testing.assert_array_equal(left.step_count, 40.0)
+    # A restart drops all of it; the estimate stays until new evidence arrives.
+    none = drop(fit, nobody, ~nobody)
+    for field in (none.step_weight, none.step_count, none.own_reports, none.own_steps):
+        np.testing.assert_array_equal(field, 0.0)
+    np.testing.assert_array_equal(none.inverse_step, fit.inverse_step)
+
+
 def test_standard_errors_treat_chains_as_clusters():
     """The pooled ratio sum(U_i) / sum(W_i) over chains i, with its cluster-robust error."""
     n, d = 5, 3
@@ -330,7 +452,7 @@ def test_standard_errors_treat_chains_as_clusters():
         policy = DiagonalAdaptation(estimator=estimator)
         np.testing.assert_allclose(_standard_error(sums, policy), expected, rtol=1e-12)
     # One contributing chain gives no error estimate, and so no decision.
-    single = jax.tree.map(lambda x: x.at[1:].set(0), fit)
+    single = jax.tree.map(lambda x: x.at[1:].set(jnp.zeros((), x.dtype)), fit)
     sums = jax.tree.map(lambda x: x.sum(axis=0), jax.vmap(_own_sums)(single))
     assert not np.isfinite(_standard_error(sums, DiagonalAdaptation()))
 
