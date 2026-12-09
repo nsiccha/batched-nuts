@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.1.25
+
+`PooledStreaming` warmup ends for the other chains when one chain enters with a step
+size so small that its own `1 / step**2` is infinite: below about 1e-154, or 5e-20 in
+float32. A step search can leave a chain that nothing helps at such a step size, for
+example by halving it down to about 1e-250. The median of the chains' own step sizes,
+which says whose evidence is pooled, was then infinite in every lane: no chain agreed
+with it, none fed the pool, and no chain stopped warming up or kept a draw (8 chains on
+a 6-dimensional Gaussian: none in 3,000 rounds). The median now takes only finite
+values. That chain is left out and keeps warming up at a step size of zero, while the
+others stop together and keep draws (there in round 108, as when that chain starts at
+their step size). `warmup` returns only when every chain has stopped, so it does not
+return with such a chain; `sample_batches` delivers the others' draws. When every
+chain's value is finite nothing changes: such a run gives the same draws as 0.1.24, bit
+for bit.
+
 ## 0.1.24
 
 `PooledStreaming` warmup ends when the chains' median step size moves late in warmup.

@@ -616,8 +616,16 @@ def _pool_stream(fit, totals, policy, tolerance):
 
 
 def _lane_median(values, take):
-    """The median of `values` over the lanes in `take`, by bisection with psums over lanes
-    (the lower of the two middle values when their number is even)."""
+    """The median of the finite `values` over the lanes in `take`, by bisection with psums
+    over lanes (the lower of the two middle values when their number is even).
+
+    A value that is not finite takes no part: one infinite value would hold every
+    bisection midpoint at infinity. A chain's own 1 / step**2 is infinite when its first
+    step size was below about 1e-154 (in float32, 5e-20), as a step search leaves a chain
+    that nothing helps; with it in the median, no chain would agree with the median and
+    no chain's warmup would end.
+    """
+    take = take & jnp.isfinite(values)
     limits = jnp.finfo(values.dtype)
     low = jax.lax.pmin(jnp.where(take, values, limits.max), "lanes")
     high = jax.lax.pmax(jnp.where(take, values, limits.min), "lanes")

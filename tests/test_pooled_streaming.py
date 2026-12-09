@@ -373,6 +373,39 @@ def test_a_chain_that_needs_another_step_size_does_not_hold_up_the_others():
     assert frozen == {job: int(spent[job]) for job in range(n)}
 
 
+@pytest.mark.parametrize("dtype, first", [(np.float64, 1e-250), (np.float32, 1e-25)])
+def test_a_chain_whose_own_step_size_overflows_does_not_hold_up_the_others(dtype, first):
+    """A step search can leave a chain that nothing helps at a tiny step size, such as
+    1e-250. Below about 1e-154 (in float32, 5e-20) the chain's own 1 / step**2 is
+    infinite. Until 0.1.25 that made the chains' median infinite, so no chain agreed
+    with it and none fed the pool: in 3,000 rounds no chain stopped warming up and none
+    kept a draw. The chain is now left out of the median: the others stop together and
+    draw, and it warms on."""
+    n = 8
+    scales = SCALES.astype(dtype)
+
+    def target(q):
+        return -0.5 * jnp.sum((q / scales) ** 2)
+
+    start = jobs_for(n)
+    jobs = Jobs(
+        start.key,
+        start.position.astype(dtype),
+        np.where(np.arange(n) == 0, first, start.step_size).astype(dtype),
+        start.inverse_mass.astype(dtype),
+    )
+    events, kept = [], np.zeros(n, int)
+    for batch in sample_batches(
+        target, jobs, schedule=PooledStreaming(), max_depth=6, on_warmup=events.extend,
+        max_rounds=1500, rounds_per_batch=500, buffer_size=64,
+    ):  # fmt: skip
+        np.add.at(kept, batch.records.job, 1)
+    frozen = {e.job: e.round for e in events if e.frozen}
+    assert sorted(frozen) == list(range(1, n))
+    assert len(set(frozen.values())) == 1  # the others stop together
+    assert kept[0] == 0 and (kept[1:] > 100).all()
+
+
 def test_the_median_over_lanes_counts_only_the_lanes_taken():
     median = jax.vmap(_lane_median, axis_name="lanes")
     values = jnp.asarray([3.0, -1.0, 10.0, 0.5, 7.0, 100.0])
@@ -381,6 +414,22 @@ def test_the_median_over_lanes_counts_only_the_lanes_taken():
     # The lower of the two middle values when their number is even.
     np.testing.assert_allclose(median(values, take.at[4].set(False)), 0.5, atol=1e-6)
     np.testing.assert_allclose(median(values, ~take), 100.0)
+
+
+def test_the_median_over_lanes_takes_only_finite_values():
+    """Until 0.1.25 one infinite value held every bisection midpoint at infinity: the
+    median was infinite in every lane."""
+    median = jax.vmap(_lane_median, axis_name="lanes")
+    values = jnp.asarray([3.0, jnp.inf, -1.0, 10.0, -jnp.inf, 0.5, jnp.nan, 7.0])
+    np.testing.assert_allclose(median(values, jnp.ones(8, bool)), 3.0, atol=1e-6)
+    # The reporter's case: the chains' log own 1 / step**2, chain 0's first step 1e-250.
+    step = jnp.asarray([1e-250, 0.3, 0.3, 0.25, 0.35, 0.3, 0.28, 0.32])
+    log_own = jnp.log(jnp.exp(-2 * jnp.log(step)))  # as _initial and _stream_step
+    assert log_own[0] == jnp.inf
+    middle = median(log_own, jnp.ones(8, bool))
+    np.testing.assert_allclose(middle, -2 * np.log(0.3), atol=1e-6)
+    agree = np.abs(log_own - middle) <= 2 * np.log(4.0)
+    np.testing.assert_array_equal(agree, np.arange(8) > 0)
 
 
 def test_a_chain_that_leaves_takes_its_step_size_evidence_with_it():
