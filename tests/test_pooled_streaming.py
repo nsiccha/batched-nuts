@@ -432,7 +432,7 @@ def test_the_median_over_lanes_takes_only_finite_values():
     np.testing.assert_array_equal(agree, np.arange(8) > 0)
 
 
-def test_a_chain_that_leaves_takes_its_step_size_evidence_with_it():
+def test_only_a_restart_drops_the_step_size_evidence():
     n = 4
     stats = batched_stream_state(n, 2, np.ones((n, 2)), np.full(n, 0.5))
     reports, steps = np.array([2.0, 3.0, 1.0, 4.0]), np.array([4.0, 9.0, 50.0, 8.0])
@@ -445,17 +445,42 @@ def test_a_chain_that_leaves_takes_its_step_size_evidence_with_it():
     )
     drop = jax.vmap(_drop_step_evidence, axis_name="lanes")
     nobody = jnp.zeros(n, bool)
-    left = drop(fit, nobody.at[2].set(True), nobody)
-    np.testing.assert_allclose(left.step_weight, 9.0)
-    np.testing.assert_allclose(left.inverse_step, 21.0 / 9.0)
-    np.testing.assert_array_equal(left.own_reports, [2.0, 3.0, 0.0, 4.0])
-    np.testing.assert_array_equal(left.own_steps, [4.0, 9.0, 0.0, 8.0])
-    np.testing.assert_array_equal(left.step_count, 40.0)
+    jax.tree.map(np.testing.assert_array_equal, drop(fit, nobody), fit)
     # A restart drops all of it; the estimate stays until new evidence arrives.
-    none = drop(fit, nobody, ~nobody)
+    none = drop(fit, ~nobody)
     for field in (none.step_weight, none.step_count, none.own_reports, none.own_steps):
         np.testing.assert_array_equal(field, 0.0)
     np.testing.assert_array_equal(none.inverse_step, fit.inverse_step)
+
+
+def test_chains_that_leave_the_pooled_range_now_and_then_settle():
+    """Eight chains on a three-dimensional Cauchy (Student-t, one degree of freedom),
+    aimed at a mean acceptance of 0.95. One trajectory rejected outright divides a
+    chain's own step size by 3.9, so chains often leave the factor-four range around the
+    chains' median for a few trajectories, and they need smaller steps far out. Until
+    0.1.26 a chain that left took its step-size evidence with it while the step-size
+    clock kept counting that evidence. Once the estimate moved, the clock asked for more
+    reports than the pool kept, and no chain stopped warming up in 30,000 rounds (seeds 0
+    and 1). Chains that leave now keep what they gave: over seeds 0 to 11 every chain
+    stopped within 480 to 3,188 rounds."""
+    n, d, nu = 8, 3, 1.0
+
+    def target(q):
+        return -0.5 * (nu + d) * jnp.log1p(jnp.sum(q**2) / nu)
+
+    rng = np.random.default_rng(0)
+    start = rng.standard_normal((n, d)) / np.sqrt(rng.chisquare(nu, n) / nu)[:, None]
+    keys = jax.random.split(jax.random.key(0), n)
+    jobs = Jobs(keys, start, np.full(n, 0.3), np.ones((n, d)))
+    events = []
+    for _ in sample_batches(
+        target, jobs, diagonal=DiagonalAdaptation(estimator="fixed"),
+        schedule=PooledStreaming(), max_depth=6, target_acceptance=0.95,
+        on_warmup=events.extend, max_rounds=4000, rounds_per_batch=2000, buffer_size=32,
+    ):  # fmt: skip
+        pass
+    frozen = {e.job for e in events if e.frozen}
+    assert frozen == set(range(n))
 
 
 def test_each_chains_count_starts_again_with_the_step_size_evidence():

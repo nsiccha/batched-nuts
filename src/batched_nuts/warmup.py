@@ -640,22 +640,20 @@ def _lane_median(values, take):
     return high
 
 
-def _drop_step_evidence(fit, leave, restart):
-    """Take out of the pooled step-size evidence what the chains in `leave` contributed,
-    or all of it (`restart`, the same in every pooling lane); those chains hold none."""
-    weight, steps = jax.lax.psum(
-        (jnp.where(leave, fit.own_reports, 0), jnp.where(leave, fit.own_steps, 0)),
-        "lanes",
-    )
-    left = jnp.maximum(fit.step_weight - weight, 0)
-    total = fit.step_weight * fit.inverse_step - steps
-    some = (left > 0) & (total > 0) & (weight > 0)
+def _drop_step_evidence(fit, restart):
+    """Drop all pooled step-size evidence and its clock (`restart`, the same in every
+    pooling lane); the estimate stays until new evidence arrives.
+
+    A chain that leaves the chains' band keeps what it contributed while inside it, as
+    its metric evidence stays: until 0.1.26 it took its step-size evidence with it while
+    the step-size clock kept counting that evidence, so a pool whose chains leave the
+    band now and then held a small part of what its clock asked to double.
+    """
     return fit._replace(
-        inverse_step=jnp.where(some, total / jnp.where(some, left, 1), fit.inverse_step),
-        step_weight=jnp.where(restart, 0, left),
+        step_weight=jnp.where(restart, 0, fit.step_weight),
         step_count=jnp.where(restart, 0, fit.step_count),
-        own_reports=jnp.where(leave | restart, 0, fit.own_reports),
-        own_steps=jnp.where(leave | restart, 0, fit.own_steps),
+        own_reports=jnp.where(restart, 0, fit.own_reports),
+        own_steps=jnp.where(restart, 0, fit.own_steps),
     )
 
 
@@ -990,8 +988,11 @@ def _stream_step(
     # the chains whose own step size is within _STEP_GROWTH of the chains' median: a
     # chain elsewhere (one still in a place that needs much smaller steps) would set
     # every chain's step size, since a trajectory rejected outright asks for less than
-    # half its own, whatever that is. Step-size evidence from before that median moved
-    # by the factor is dropped: it says nothing about step sizes that far from its own.
+    # half its own, whatever that is. A chain outside that range adds nothing until it
+    # is back, and keeps what it gave while inside: one trajectory can take a chain's own
+    # step size out of the range (at a target of 0.95, one rejected outright divides it
+    # by 3.9). Step-size evidence from before that median moved by the factor is
+    # dropped: it says nothing about step sizes that far from its own.
     settled = fit.settled
     pooling = warming & ~settled
     usable = reports & jnp.isfinite(implied) & (implied > 0)
@@ -1007,7 +1008,6 @@ def _stream_step(
         fit._replace(
             tree=tree, own_step=own_step, anchor=jnp.where(restart, middle, fit.anchor)
         ),
-        pooling & ~agree,
         restart,
     )
     pooled = pooling & agree

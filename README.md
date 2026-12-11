@@ -219,7 +219,9 @@ factor 1.8, so a chain follows a step size that is wrong by a factor of 1,000 in
 direction within about twenty of its trajectories. The shared estimate pools the
 evidence of the chains whose own step size is within a factor of four of the chains'
 median. A chain elsewhere, for example one that is still in a place which needs a much
-smaller step size, is left out and takes its evidence with it. The median takes only
+smaller step size, adds nothing until it is back, and keeps what it gave while inside:
+one trajectory can take a chain out of that range and the next bring it back (at a
+`target_acceptance` of 0.95, one rejected outright divides its step size by 3.9). The median takes only
 finite values: a chain whose `1 / step**2` is infinite, because its first step size was
 below about 1e-154 (in float32, 5e-20) as a step search leaves a chain that nothing
 helps, is left out too. It keeps warming up at a step size of zero for good, so

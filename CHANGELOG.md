@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.1.26
+
+`PooledStreaming` warmup ends when the chains often leave the range of step sizes that
+is pooled. A chain whose own step size is more than a factor of four from the chains'
+median adds no evidence to the shared step size. Until now it also took the evidence it
+had given with it, while the step-size clock kept counting that evidence. The clock asks
+for the evidence to double after the step size last moved, so once most of it had been
+dropped, the step size had to hold for far longer than the pool kept. At a
+`target_acceptance` of 0.95 one trajectory rejected outright divides a chain's own step
+size by 3.9, which takes it out of the range, so chains left often. On a 3-dimensional
+Cauchy (Student-t with one degree of freedom) with 8 chains no chain stopped warming up
+in 30,000 rounds. On a 65-coordinate model with two random walks in another package's
+port of this rule, 99.5% of 362,272 reports had been dropped and no chain stopped.
+
+A chain that leaves the range now keeps what it gave while inside, and adds nothing
+until it is back; all step-size evidence is still dropped when the chains' median moves
+by a factor of four. On the 3-dimensional Cauchy every chain now stops within 480 to
+3,188 rounds (seeds 0 to 11).
+
+Over 48 runs with 16 chains and a fixed metric, warmup had not ended after 150,000 rounds
+in 7 and now ends in all. Of the other 41 it ends in the same round in 13, earlier in 14
+and later in 14; 11 of the later ones are funnels, 8 of them the steeper one, where the
+step size a chain needs differs most between the neck and the mouth. There one early
+stop sampled at a mean acceptance of 0.12 with 85% of its transitions divergent; that
+run now stops after 83,293 rounds and samples at 0.75 with 0.9% divergent. Rounds until
+every chain stopped, and the mean acceptance of the draws after it (6 seeds each):
+
+| distribution (16 chains) | target acceptance | rounds before | now | acceptance before | now |
+|---|---|---|---|---|---|
+| funnel, 31 coordinates, scale `exp(q0)` | 0.8 | 137 to 6,717 | 137 to 6,717 | 0.82 to 0.86 | 0.82 to 0.86 |
+| | 0.95 | 677 to 2,147 | 677 to 15,524 | 0.95 to 0.96 | 0.95 to 0.96 |
+| funnel, 31 coordinates, scale `exp(1.5 q0)` | 0.8 | 837 to 11,933 | 837 to 83,293 | 0.12 to 0.87 | 0.75 to 0.86 |
+| | 0.95 | 1,653 to 21,710 | 940 to 86,474 | 0.92 to 0.94 | 0.92 to 0.96 |
+| Student-t, 1 degree of freedom, 11 coordinates | 0.8 | 25,082 to 61,305 | 25,082 to 121,840 | 0.18 to 0.26 | 0.18 to 0.26 |
+| | 0.95 | none ended | 463 to 6,693 | | 0.88 to 0.96 |
+| Student-t, 2 degrees of freedom, 11 coordinates | 0.8 | 987 to 118,886, one not ended | 474 to 4,684 | 0.66 to 0.72 | 0.62 to 0.73 |
+| | 0.95 | 554 to 10,693 | 333 to 1,090 | 0.95 to 0.97 | 0.94 to 0.95 |
+
+Divergent transitions are as before except in the steeper funnel at 0.8 (before 0 to
+85%, now 0 to 0.9%). Each chain started from a draw of the target, at a step size of
+0.3, with a maximum tree depth of 8; 150,000 rounds at most.
+
+`_drop_step_evidence(fit, restart)` no longer takes the chains that leave.
+
 ## 0.1.25
 
 `PooledStreaming` warmup ends for the other chains when one chain enters with a step
