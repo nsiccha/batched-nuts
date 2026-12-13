@@ -6,11 +6,71 @@ import numpy as np
 import pytest
 from blackjax.adaptation.step_size import dual_averaging_adaptation
 
-from batched_nuts import Jobs, sample, warmup
+from batched_nuts import (
+    DiagonalAdaptation,
+    FixedWindows,
+    Jobs,
+    StructuredAdaptation,
+    sample,
+    warmup,
+)
 from batched_nuts.nuts import _advance, _assign, _begin_next, _empty_lanes
-from batched_nuts.warmup import _dual, _start_dual
+from batched_nuts.structured import _prepare_factor
+from batched_nuts.warmup import _compiled_warmup, _dual, _initial_lanes, _start_dual
 
 from targets import gaussian_jobs
+
+
+@pytest.mark.parametrize("policy", [DiagonalAdaptation(), StructuredAdaptation(capacity=4)])
+def test_refill_reuses_trajectory_storage_and_preserves_results(policy):
+    width, dim, depth = 2, 3, 2
+    keys = jax.random.key_data(jax.random.split(jax.random.key(19), width))
+    position = np.arange(width * dim, dtype=float).reshape(width, dim)
+    metric = np.ones_like(position)
+    if isinstance(policy, StructuredAdaptation):
+        metric = _prepare_factor(metric, policy.max_reflections)
+    rows = Jobs(keys, position, np.full(width, 0.1), metric)
+    lanes, chains = _empty_lanes(width, dim, position.dtype, depth, None, metric)
+    schedule = FixedWindows((3,), 2)
+    stats = _initial_lanes(
+        lanes.proposal.position,
+        lanes.proposal.grad,
+        chains.step_size,
+        chains.inverse_mass,
+        n_windows=len(schedule.lengths()),
+        policy=policy,
+    )
+    shared = jnp.arange(dim, dtype=position.dtype)
+
+    def density(x, mean):
+        return -jnp.sum((x - mean) ** 2) / 2
+
+    refill, _ = _compiled_warmup(density, depth, policy, schedule, "mean", True)
+    reference = jax.jit(refill.__wrapped__)
+    ids = np.arange(width, dtype=np.int32)
+
+    def host_array(x):
+        if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+            x = jax.random.key_data(x)
+        return np.array(x)
+
+    # Start both lanes, then replace just one while the other keeps its trajectory.
+    for take in (np.array([True, True]), np.array([True, False])):
+        args = (lanes, chains, stats, take, ids, rows, None, shared)
+        plan = refill.lower(*args)
+        assert plan.donate_argnums == tuple(range(len(jax.tree.leaves(lanes))))
+        executable = plan.compile()
+        memory = executable.memory_analysis()
+        if memory is not None:
+            assert memory.alias_size_in_bytes > 0
+        expected = jax.tree.map(host_array, reference(*args))
+        result = executable(*args)
+        jax.tree.map(
+            np.testing.assert_array_equal, jax.tree.map(host_array, result), expected
+        )
+        lanes, chains, stats = result[:3]
+        np.testing.assert_array_equal(lanes.proposal.position[1], position[1])
+        rows = rows._replace(position=position + 5)
 
 
 def test_refill_budgets_metric_and_sampling_keys():

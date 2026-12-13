@@ -23,6 +23,30 @@ def density(q):
     return -jnp.dot(q, q) / 2
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_invalid_start_can_retry_with_same_jobs_and_shared_data(stream):
+    # Deliberately share storage between two job fields.
+    initial = jnp.ones((3, 2))
+    jobs = Jobs(jax.random.split(jax.random.key(17), 3), initial, jnp.ones(3), initial)
+    data = jnp.arange(6.0).reshape(3, 2)
+    options = dict(schedule=FixedWindows((2,), 2), max_depth=2, data=data)
+    keys = np.array(jax.random.key_data(jobs.key))
+
+    def run(target):
+        if stream:
+            return next(sample_batches(target, jobs, max_rounds=1, **options)).num_rounds
+        return len(warmup(target, jobs, num_lanes=2, **options).jobs.position)
+
+    with pytest.raises(ValueError, match="Nonfinite initial log density or gradient"):
+        run(lambda q, obs: jnp.log(obs[0, 0] - q[0]))
+    assert run(lambda q, obs: -jnp.sum((q - obs) ** 2) / 2) == (1 if stream else 3)
+    np.testing.assert_array_equal(jax.random.key_data(jobs.key), keys)
+    np.testing.assert_array_equal(jobs.position, np.ones((3, 2)))
+    np.testing.assert_array_equal(jobs.step_size, np.ones(3))
+    np.testing.assert_array_equal(jobs.inverse_mass, np.ones((3, 2)))
+    np.testing.assert_array_equal(data, np.arange(6.0).reshape(3, 2))
+
+
 @pytest.mark.parametrize("adapt", [False, True])
 def test_earliest_and_every_available_draw_at_budget(adapt):
     n = 3

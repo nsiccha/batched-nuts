@@ -1332,7 +1332,8 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
 
         return jax.lax.while_loop(busy, iteration, (lanes, stats))
 
-    return jax.jit(refill), jax.jit(run)
+    # Only the replaced lanes own independent buffers. Chains and stats can alias.
+    return jax.jit(refill, donate_argnums=(0,)), jax.jit(run)
 
 
 def _prepare_warmup(
