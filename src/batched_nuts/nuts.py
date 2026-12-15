@@ -689,11 +689,21 @@ def _prepare_queue(logdensity, jobs, data):
         dataset = (
             None if jobs.dataset is None else _dataset_indices(jobs.dataset, data, num_jobs)
         )
+    # Checked in the dtype the sampler integrates with: a step that rounds to zero or
+    # overflows there is refused too. A zero step leaves the chain where it is with
+    # full acceptance and no divergence, so nothing downstream would report it.
+    step_size = np.asarray(jobs.step_size, dtype)
+    if step_size.shape != (num_jobs,) or not np.all(
+        np.isfinite(step_size) & (step_size > 0)
+    ):
+        raise ValueError(
+            f"jobs.step_size must have shape {(num_jobs,)} and finite positive entries."
+        )
     # The queue stays in host memory; the device only ever sees the chains in the lanes.
     queue = Jobs(
         key=np.asarray(jax.random.key_data(jobs.key)),
         position=position,
-        step_size=np.asarray(jobs.step_size, dtype),
+        step_size=step_size,
         inverse_mass=(
             _validate_factor(jobs.inverse_mass, position.shape, dtype)
             if isinstance(jobs.inverse_mass, MetricFactor)

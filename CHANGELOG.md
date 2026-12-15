@@ -1,5 +1,37 @@
 # Changelog
 
+## 0.1.27
+
+Children started from a warmup transition (`Branching(warmup_history=h)`) now start where
+and when their source did. Three things were wrong with `PooledStreaming`, which can
+freeze a chain part way through a trajectory:
+
+- `Parent.warmup_rounds` and `BranchOrigin.source_round` were counted back from the
+  freeze, as if it ended the last completed transition. Each was late by the length of
+  the abandoned part: a first transition of 7 leapfrogs could be listed at round 12.
+  They are now the rounds in which the transitions completed.
+- A chain that froze before completing a warmup transition ended the stream with an
+  `IndexError`. It now has `warmup_rounds == ()`, so a `choose` function that takes
+  `p.warmup_rounds[-1]` must check for that.
+- With a `Centering`, a child took its source's coordinates as they were, but in the
+  parent's frozen chart, which is another model point. On a normal distribution around
+  10 that learned to be noncentered, the child of a source at 9.06 started at 19.06. The
+  coordinates are now converted to the frozen chart. The history keeps a chart for each
+  saved position, only when a `Centering` is used.
+
+`FixedWindows` and `AdaptiveWindows` freeze a chain at the end of a transition, so their
+rounds were right and do not change. The draws of the original chains do not change under
+any schedule, nor do children started from a retained draw.
+
+Every sampler now refuses a step size that is zero, negative, infinite or NaN, in the
+dtype it integrates with, and `jobs.step_size` of the wrong shape. Only warmup checked
+this. With fitted jobs, `sample` and `sample_batches` accepted a step size of zero and
+returned the starting position as every draw, at an acceptance rate of one and without a
+divergence. The check also applies to a request for no draws or no rounds.
+
+The guide and the docstrings now say that each chain ends its warmup in its own round, as
+it has since 0.1.23. Parts of them still said that all chains start sampling together.
+
 ## 0.1.26
 
 `PooledStreaming` warmup ends when the chains often leave the range of step sizes that

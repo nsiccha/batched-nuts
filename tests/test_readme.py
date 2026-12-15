@@ -1,14 +1,18 @@
-"""The usage example of the README runs and does what the README says."""
+"""The README's examples run and do what the README says."""
 
 import re
 from pathlib import Path
 
 import numpy as np
 
+from batched_nuts import Branch
+from batched_nuts.branching import Parent
+
+README = (Path(__file__).parent.parent / "README.md").read_text()
+
 
 def test_usage_example():
-    readme = (Path(__file__).parent.parent / "README.md").read_text()
-    example = re.search(r"```python\n(.*?)```", readme, re.DOTALL).group(1)
+    example = re.search(r"```python\n(.*?)```", README, re.DOTALL).group(1)
     names = {}
     exec(example, names)
     draws = names["draws"]
@@ -19,3 +23,14 @@ def test_usage_example():
     error = draws.position.mean(axis=1) - means
     assert np.abs(error).max() < 1.0
     assert np.abs(error.mean(axis=0)).max() < 0.05
+
+
+def test_warmup_endpoint_example_skips_a_parent_without_one():
+    pattern = r"```python\n(def choose_warmup_endpoints.*?)```"
+    names = {"Branch": Branch}
+    exec(re.search(pattern, README, re.DOTALL).group(1), names)
+    parents = (Parent(0, 0, None, ()), Parent(1, 0, None, (3, 9)), Parent(2, 0, 12, (4,)))
+    choose = names["choose_warmup_endpoints"]
+    assert choose(None, parents, 2) == [Branch(1, 9, 20), Branch(2, 4, 20)]
+    assert choose(None, parents, 1) == [Branch(1, 9, 20)]
+    assert choose(None, parents[:1], 2) == []

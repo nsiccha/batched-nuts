@@ -260,13 +260,17 @@ trajectories that end first, and the estimates could look settled before some ch
 completed a single transition. Each count is kept on its estimate's own clock: the
 metric's from the start of warmup, the step size's from when its evidence last began.
 Step-size evidence dropped because the chains' median moved is not asked to double
-again. In the round warmup stops, every
-chain installs the final estimates and starts its first sampling transition from
-its current state, abandoning a warmup trajectory still in progress. All chains
-therefore start sampling in the same round, and `warmup` returns one step size and
-one inverse mass for every job. Warmup has no length limit: if the estimates never
-settle, it keeps going. In `sample_batches`, `max_rounds` or closing the iterator
-ends it; `warmup` does not return.
+again.
+
+Each chain starts sampling in the round in which it takes the shared values. It begins
+its first sampling transition from its current state and abandons a warmup trajectory
+still in progress. The pooled chains do this together, in the round in which the
+estimates settle. A chain left out until then does it in a later round of its own, so
+chains can start sampling in different rounds. `warmup` waits for the last one and
+returns one step size and one inverse mass for every job. `sample_batches` returns each
+chain's draws from its own start on, and its `on_warmup` events give that round.
+Warmup has no length limit: if the estimates never settle, it keeps going. In
+`sample_batches`, `max_rounds` or closing the iterator ends it; `warmup` does not return.
 
 `jitter` (default 0) gives each warmup trajectory its own log-normal step size about
 the chain's own, with that standard deviation in the log step size. The estimate
@@ -343,18 +347,19 @@ Only cells whose location and log scale read no other cell are supported (level 
 
 Use it only for chains that start in one region. Pooled estimates assume that every
 chain's evidence describes the same distribution. From dispersed starts on a
-hierarchical model that is false: chains still stuck in a funnel neck add their
-evidence to the pool, and they freeze with the others. Check R-hat across chains.
+hierarchical model that is false: chains still stuck in a funnel neck can add their
+evidence to the pool and freeze with the others. Check R-hat across chains.
 
 The schedule requires one shared dataset (omit `Jobs.dataset`, or give every job the
 same index), and every chain must run from the start (`warmup` needs `num_lanes` at
 least the number of jobs). It needs a diagonal metric, the diagonal policy's default
 memory, intervals, clocks, variance and `include_initial`, and `"mean"` or
-`"symmetric"` acceptance. In `on_warmup` events, every chain reports `frozen` in the
-round warmup stopped. Its `stable` and `stability_range` give the pooled test: the
-larger of the changes and of two standard errors, compared with `log(tolerance)`.
-There are no window
-closures and no window evidence. Branching is allowed: children start frozen.
+`"symmetric"` acceptance. In `on_warmup` events, each chain reports `frozen` once, in
+the round in which it took the shared estimates. That round can differ between chains.
+The event's `stable` and `stability_range` give the pooled test that settled the
+estimates, the same for every chain: the larger of the changes and of two standard
+errors, compared with `log(tolerance)`. There are no window closures and no window
+evidence. Branching is allowed: children start frozen.
 
 ## Correlated metrics
 
@@ -611,6 +616,9 @@ for batch in sample_batches(logdensity, jobs, schedule=AdaptiveWindows(),
     draw_count += len(batch.records.job)
 ```
 
+Under every schedule, chains can freeze in different rounds, so keep the rounds by job,
+as here. A chain in `freeze_rounds` already draws while others are still warming up.
+
 The callback receives a tuple of up to 64 `WarmupEvent` records from one
 leapfrog round, in job order. It runs synchronously as the iterator advances,
 before the draw batch for that round is yielded. Callback exceptions propagate
@@ -621,7 +629,7 @@ same with diagnostics enabled or disabled. A run with fitted jobs skips warmup.
   of the run. One record covers all events for that job in that round.
   `divergent` marks a divergent warmup transition, including one before the
   first window closes. `window_closed` marks the last transition in the window.
-  `frozen` marks completion of final calibration and `failed` marks exhaustion.
+  `frozen` marks the end of this chain's warmup and `failed` marks exhaustion.
 - `num_evaluations`, `num_transitions` and `num_divergences` count work in
   this window through the event. At an adaptive metric-window close,
   `stable` gives the stopping decision once a comparison is possible.
@@ -686,13 +694,25 @@ transitions. The first retained child transition has draw number zero and its
 actual completion round on the original stream clock.
 
 Set `warmup_history=h` to keep the last `h` completed warmup transition
-positions per original chain. The bounded device buffer includes the final
-calibration endpoint. The sampler copies these points to the host when the
-parent freezes. The callback can select one with
-`Branch(p.job, p.warmup_rounds[-1], settle=n)`. Choose the settling period
-explicitly for a warmup source. The child runs its first `n` completed
-transitions with the inherited tuning before contributing draws. The source
-position itself contributes no extra draw. With the default history size of
+positions per original chain in a bounded device buffer. The sampler copies these
+points to the host when the parent freezes. `p.warmup_rounds` lists the rounds in
+which they completed, oldest first, and the callback can start a child from one:
+
+```python
+def choose_warmup_endpoints(batch, parents, room):
+    available = [p for p in parents if p.warmup_rounds]
+    return [Branch(p.job, p.warmup_rounds[-1], settle=20) for p in available[:room]]
+```
+
+`FixedWindows` and `AdaptiveWindows` freeze a chain at the end of a transition, so the
+last round is the freeze. `PooledStreaming` can freeze a chain part way through a
+trajectory. Its last completed transition is then earlier, and a chain that had not
+completed one offers no rounds: `p.warmup_rounds` is empty. With a `Centering`, the
+child starts from the same model point in the parent's frozen chart.
+
+Choose the settling period explicitly for a warmup source. The child runs its first
+`settle` completed transitions with the inherited tuning before contributing draws. The
+source position itself contributes no extra draw. With the default history size of
 zero, only the most recent retained draw per eligible parent is available.
 
 The callback receives a draw batch, eligible parents and the remaining capacity

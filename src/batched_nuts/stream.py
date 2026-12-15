@@ -115,7 +115,10 @@ def _mixed_loop(
         limit,
         first,
         history=None,
+        elapsed=None,
     ):
+        # `elapsed` counts the rounds before this call: the stream's clock, which the
+        # saved warmup transitions are dated on.
         state = state._replace(num_iterations=jnp.int32(0))
         if not observe:
             state = state._replace(num_records=jnp.int32(0))
@@ -163,7 +166,9 @@ def _mixed_loop(
                 num_iterations=state.num_iterations + 1,
             )
             if save_history:
-                history = history.record(result[-1], records)
+                history = history.record(
+                    result[-1], records, elapsed + state.num_iterations
+                )
             return state, chains, stats, events, history
 
         initial = None
@@ -252,7 +257,7 @@ def _deliver_events(
         batch = []
         for job, fit in zip(group, fitting, strict=True):
             phase = int(info.phase[job])
-            # A PooledStreaming freeze reports the pooled test that ended warmup.
+            # A PooledStreaming freeze reports the pooled test that settled the estimates.
             compared = (adaptive and fit and phase > 0) or (
                 streaming and bool(info.closed[job])
             )
@@ -494,7 +499,8 @@ def _prepare_stream(
     branches = None
     if branching is not None:
         datasets = np.zeros(width, np.int32) if queue.dataset is None else queue.dataset
-        branches = _Branches(branching, datasets, buffer_size, target)
+        centering = getattr(schedule, "centering", None)
+        branches = _Branches(branching, datasets, buffer_size, target, centering)
     if max_rounds == 0:
         return None if lower else iter(())
 
@@ -600,8 +606,9 @@ def _prepare_stream(
         )
         can_grow = branching is not None and width < branching.max_chains
         if can_grow and branching.warmup_history:
+            chart_shape = None if centering is None else queue.chart.shape[1:]
             make_history = partial(
-                _History.empty, width, branching.warmup_history, dim, dtype
+                _History.empty, width, branching.warmup_history, dim, dtype, chart_shape
             )
             history_args = (jax.eval_shape(make_history) if lower else make_history(),)
         step = mixed_kernel(bool(history_args), can_grow)
@@ -620,7 +627,15 @@ def _prepare_stream(
         limit = _round_limit(0, max_rounds, rounds_per_batch)
         return LoweredStream(
             startup,
-            step.lower(state, chains, shared_data, *round_args, limit, True, *history_args),
+            step.lower(
+                state,
+                chains,
+                shared_data,
+                *round_args,
+                limit,
+                True,
+                *_with_clock(history_args, 0),
+            ),
         )
     return _round_batches(
         state,
@@ -665,6 +680,11 @@ def _output_shapes(traced, placement, lowered=None):
     return jax.tree.map(lambda shape: shape.update(sharding=placement), shapes)
 
 
+def _with_clock(history_args, rounds):
+    """The history and the rounds completed so far, for a loop that saves history."""
+    return (*history_args, np.int32(rounds)) if history_args else ()
+
+
 def _round_limit(rounds, max_rounds, rounds_per_batch):
     limit = np.iinfo(np.int32).max
     if max_rounds is not None:
@@ -699,7 +719,15 @@ def _round_batches(
         freeze_checkpoint = False
         new_failures = np.empty(0, dtype=np.intp)
         limit = _round_limit(rounds, max_rounds, rounds_per_batch)
-        result = step(state, chains, shared_data, *round_args, limit, first, *history_args)
+        result = step(
+            state,
+            chains,
+            shared_data,
+            *round_args,
+            limit,
+            first,
+            *_with_clock(history_args, rounds),
+        )
         if step is loop:
             state = result
             del result
@@ -721,7 +749,7 @@ def _round_batches(
                 frozen = ready
             if history_args:
                 history_args = (diagnostics.pop(),)
-                branches.save_frozen(history_args[0], newly_ready, rounds)
+                branches.save_frozen(history_args[0], newly_ready)
             freeze_checkpoint = (
                 branches is not None and branches.room > 0 and bool(np.any(newly_ready))
             )
@@ -754,18 +782,18 @@ def _round_batches(
                 batch = branches.retained(batch)
                 origins = ()
                 if rounds != max_rounds:
-                    origins, points = branches.choose(batch, frozen)
+                    origins, sources = branches.choose(batch, frozen)
                     if origins:
                         stats, keys = round_args[:2] if step is not loop else (None, None)
                         state, chains, stats, keys = branches.grow(
-                            state, chains, stats, keys, origins, points, shared_data
+                            state, chains, stats, keys, origins, sources, shared_data
                         )
                         if step is not loop:
                             round_args = (stats, keys, *round_args[2:])
                             if not branches.room:
                                 history_args = ()
                                 step = mixed_kernel()
-                        del stats, keys, points
+                        del stats, keys, sources
                         progress = np.r_[progress, np.full(len(origins), rounds, np.int64)]
                         frozen = np.r_[frozen, np.ones(len(origins), bool)]
                         failed = np.r_[failed, np.zeros(len(origins), bool)]

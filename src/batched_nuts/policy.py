@@ -143,8 +143,8 @@ class Centering:
 
 @dataclass(frozen=True)
 class PooledStreaming:
-    """Adapt one diagonal metric and one step size for all chains, online, and start every
-    chain sampling in the round in which both estimates have stopped changing.
+    """Adapt one diagonal metric and one step size for all chains, online, and start each
+    chain sampling in the round in which it takes them, once both have stopped changing.
 
     Every round, the trajectories that end in any chain update moments of positions and
     gradients pooled about the common mean, and an estimate of the step size at which mean
@@ -152,8 +152,8 @@ class PooledStreaming:
     trajectory ends. A trajectory implies a step size at most four times its own. While
     it warms up each chain runs its own step size, an average of what its own latest
     trajectories implied, and the pooled estimates take the evidence of the chains whose
-    own step size is within a factor of four of the chains' median. Warmup
-    stops in the first round in which each estimate has stayed within a factor
+    own step size is within a factor of four of the chains' median. The estimates
+    settle in the first round in which each has stayed within a factor
     `tolerance` of its own lagged value while its evidence at least doubled, and its two
     standard errors (chains as independent clusters) are within that factor: for the
     metric, its coordinate scales (the change up to a common factor); and the step size.
@@ -161,8 +161,8 @@ class PooledStreaming:
     lagged value. The chains that are pooled then take the shared estimates and start
     sampling, and so does a chain whose own step size is larger. A chain whose own step
     size is less than a quarter of the shared one keeps warming up with its own and takes
-    them, unchanged, in the round in which it no longer is. At least two chains are
-    required.
+    them, unchanged, in the round in which it no longer is, so chains can start sampling
+    in different rounds. At least two chains are required.
     `jitter` > 0 gives each warmup trajectory its own
     log-normal step size about the chain's own. `synchronize` > 0 scales the step
     size of a chain's next warmup trajectory by `exp(-synchronize * z)`, where `z` is its

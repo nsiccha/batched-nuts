@@ -836,6 +836,14 @@ def _pool_centering(centering, fit, old, proposal, chart, reports, keep, toleran
     return fit, held, change
 
 
+def _rechart_position(centering, position, old, new):
+    """The coordinates in chart `new` of the model point that `position` is in `old`."""
+    groups = centering.groups
+    location, log_scale = _effect_prior(centering, position)
+    z = (position[groups] - old * location) * jnp.exp(-old * log_scale)
+    return position.at[groups].set(new * location + z * jnp.exp(new * log_scale))
+
+
 def _rechart(centering, proposal, old, new):
     """The same model point in chart `new`, with its log density and gradient from those
     in chart `old`: no evaluation of the density.
@@ -845,11 +853,7 @@ def _rechart(centering, proposal, old, new):
     exponents.
     """
     groups = centering.groups
-    location, log_scale = _effect_prior(centering, proposal.position)
-    z = (proposal.position[groups] - old * location) * jnp.exp(-old * log_scale)
-    position = proposal.position.at[groups].set(
-        new * location + z * jnp.exp(new * log_scale)
-    )
+    position = _rechart_position(centering, proposal.position, old, new)
 
     def back(x):
         m, s = _effect_prior(centering, x)
@@ -942,11 +946,13 @@ def _stream_step(
     """One chain's leapfrog under PooledStreaming, inside the batch's vmap over lanes.
 
     The trajectories that end in this round enter the pooled estimates through a psum
-    over lanes, so every lane computes the same estimates and the same decision. A chain
-    installs the estimates when its trajectory ends. In the round warmup stops, every
-    chain installs the final estimates and starts its first sampling transition from its
-    current state, abandoning a warmup trajectory still in progress. With a Centering,
-    each chain runs in its own chart and moves to the pooled one when it installs.
+    over lanes, so every lane computes the same estimates and the same decision on
+    whether they have settled. A warming chain installs the estimates when its trajectory
+    ends. Once they have settled, a chain freezes in the first round in which it is pooled
+    or its own step size allows the shared one: it installs the final estimates and starts
+    its first sampling transition from its current state, abandoning a warmup trajectory
+    still in progress. Chains can freeze in different rounds. With a Centering, each
+    chain runs in its own chart and moves to the pooled one when it installs.
     """
     centering = schedule.centering
     chain = _tuned(chain, stats, centering)
@@ -1430,13 +1436,12 @@ def _prepare_warmup(
         )
         if schedule.centering is not None:
             _check_centering(schedule.centering, queue)
-    for name, shape in (("step_size", (n_jobs,)), ("inverse_mass", (n_jobs, dim))):
-        if name == "inverse_mass" and isinstance(queue.inverse_mass, MetricFactor):
-            continue
-        arr = getattr(queue, name)
+    # _prepare_queue has checked jobs.step_size, as it does for every sampler.
+    if not isinstance(queue.inverse_mass, MetricFactor):
+        shape, arr = (n_jobs, dim), queue.inverse_mass
         if arr.shape != shape or not np.all(np.isfinite(arr) & (arr > 0)):
             raise ValueError(
-                f"jobs.{name} must have shape {shape} and finite positive entries."
+                f"jobs.inverse_mass must have shape {shape} and finite positive entries."
             )
     if not np.all(np.isfinite(queue.position)):
         raise ValueError("Starting positions must be finite.")

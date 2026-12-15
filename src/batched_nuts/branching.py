@@ -12,13 +12,20 @@ import jax.numpy as jnp
 import numpy as np
 
 from batched_nuts.nuts import _bind_shared_data, _start_lanes
+from batched_nuts.warmup import _rechart_position
 
 if TYPE_CHECKING:
     from batched_nuts.stream import DrawBatch
 
 
 class Parent(NamedTuple):
-    """Available source rounds for one frozen original chain on its target dataset."""
+    """Available source rounds for one frozen original chain on its target dataset.
+
+    `draw_round` is the completion round of its latest retained draw, None before the
+    first. `warmup_rounds` holds those of its saved warmup transitions, oldest first. It is
+    empty without `Branching.warmup_history`, and for a chain that PooledStreaming froze
+    before it completed a transition.
+    """
 
     job: int
     dataset: int
@@ -58,38 +65,73 @@ class Branching:
 
 
 class _History(NamedTuple):
-    """The last H completed warmup transitions per original chain, on device."""
+    """The last H completed warmup transitions per original chain, on device.
+
+    Each saved position carries the round in which its transition completed, on the
+    stream's clock. A chain can freeze part way through a trajectory, or before it has
+    completed one, so the freeze round does not date its last completed transition.
+    Rounds start at one: a zero marks a slot that holds nothing yet. With a Centering a
+    warming chain changes charts, so each position also keeps the chart it is in.
+    """
 
     positions: jax.Array
-    lengths: jax.Array
+    rounds: jax.Array
     next_slot: jax.Array
+    charts: jax.Array | None = None
 
     @classmethod
-    def empty(cls, roots, capacity, dim, dtype):
+    def empty(cls, roots, capacity, dim, dtype, chart_shape=None):
         return cls(
             jnp.zeros((roots, capacity, dim), dtype),
             jnp.zeros((roots, capacity), jnp.int32),
             jnp.zeros(roots, jnp.int32),
+            None
+            if chart_shape is None
+            else jnp.zeros((roots, capacity, *chart_shape), dtype),
         )
 
-    def record(self, done, records):
-        roots, capacity = self.lengths.shape
+    def record(self, done, records, round_number):
+        roots, capacity = self.rounds.shape
         finished = done[:roots]
         # An out-of-bounds slot on unfinished rows drops that write.
         row = jnp.arange(roots)
         col = jnp.where(finished, self.next_slot, capacity)
+
+        def write(saved, new):
+            return saved.at[row, col].set(new[:roots], mode="drop")
+
         return _History(
-            self.positions.at[row, col].set(records.position[:roots], mode="drop"),
-            self.lengths.at[row, col].set(
-                records.num_integration_steps[:roots], mode="drop"
-            ),
+            write(self.positions, records.position),
+            self.rounds.at[row, col].set(round_number, mode="drop"),
             jnp.where(finished, (self.next_slot + 1) % capacity, self.next_slot),
+            None if self.charts is None else write(self.charts, records.chart),
         )
 
 
-@partial(jax.jit, static_argnums=0)
-def _grow(target, lanes, chains, stats, keys, parents, positions, key_words, shared_data):
-    """Initialize new rows with frozen parent tuning, then concatenate the states."""
+class _Source(NamedTuple):
+    """A completed transition that a child can start from, on the host."""
+
+    position: np.ndarray
+    chart: np.ndarray | None  # with a Centering, the chart the position is in
+
+
+def _in_charts(centering, positions, old, new):
+    """The coordinates in charts `new` of the model points that `positions` are in `old`.
+    A position whose two charts are equal keeps its bits."""
+    moved = jax.vmap(partial(_rechart_position, centering))(positions, old, new)
+    same = jnp.all((old == new).reshape(len(old), -1), axis=1)
+    return jnp.where(same[:, None], positions, moved)
+
+
+@partial(jax.jit, static_argnums=(0, 1))
+def _grow(
+    target, centering, lanes, chains, stats, keys, parents, sources, key_words, shared_data
+):
+    """Initialize new rows with frozen parent tuning, then concatenate the states.
+
+    The frozen tuning includes the chart. With a Centering, a source from warmup can be in
+    an earlier chart of its parent: the child starts from the same model point.
+    """
 
     def append(existing, extra):
         return jax.tree.map(lambda a, b: jnp.concatenate((a, b)), existing, extra)
@@ -101,6 +143,9 @@ def _grow(target, lanes, chains, stats, keys, parents, positions, key_words, sha
     seed = jax.random.wrap_key_data(key_words)
     new_keys = jax.vmap(partial(jax.random.fold_in, seed))(child_jobs)
     children = select(chains)._replace(job=child_jobs, key=new_keys)
+    positions = sources.position
+    if centering is not None:
+        positions = _in_charts(centering, positions, sources.chart, children.chart)
     starts = _start_lanes(
         _bind_shared_data(target, shared_data), select(lanes), children, positions
     )
@@ -113,8 +158,9 @@ def _grow(target, lanes, chains, stats, keys, parents, positions, key_words, sha
 
 
 class _Branches:
-    def __init__(self, policy, datasets, buffer_size, target):
+    def __init__(self, policy, datasets, buffer_size, target, centering=None):
         self.target = target
+        self.centering = centering
         self.policy = policy
         self.datasets = np.asarray(datasets)
         self.width = len(datasets)
@@ -141,21 +187,25 @@ class _Branches:
     def room(self):
         return self.policy.max_chains - self.width
 
-    def save_frozen(self, history, newly_ready, round_number):
+    def save_frozen(self, history, newly_ready):
         roots = np.flatnonzero(newly_ready[: len(self.datasets)])
         if not len(roots) or self.width == self.policy.max_chains:
             return
-        positions, lengths, heads = jax.device_get(
-            jax.tree.map(lambda x: x[roots], history)
-        )
-        for root, points, steps, head in zip(roots, positions, lengths, heads, strict=True):
-            order = (np.arange(len(steps)) + head) % len(steps)
-            order = order[steps[order] > 0]
-            cumulative = np.cumsum(steps[order], dtype=np.int64)
-            times = round_number - cumulative[-1] + cumulative
+        saved = jax.device_get(jax.tree.map(lambda x: x[roots], history))
+        for k, root in enumerate(roots):
+            times = saved.rounds[k]
+            # Oldest first: once the ring has wrapped, its next slot holds the oldest.
+            # A chain that froze before completing a transition has no filled slot.
+            order = (np.arange(len(times)) + saved.next_slot[k]) % len(times)
             self.history[root] = {
-                int(t): points[i].copy() for t, i in zip(times, order, strict=True)
+                int(times[i]): self.source(saved.positions, saved.charts, (k, i))
+                for i in order
+                if times[i] > 0
             }
+
+    def source(self, positions, charts, row):
+        chart = None if self.centering is None else charts[row].copy()
+        return _Source(positions[row].copy(), chart)
 
     def retained(self, batch):
         records = batch.records
@@ -179,9 +229,10 @@ class _Branches:
         for job, offset in zip(ids, reverse_indices, strict=True):
             if job < len(self.latest):
                 i = -1 - offset
+                records = batch.records
                 self.latest[job] = (
                     int(batch.completion_rounds[i]),
-                    batch.records.position[i].copy(),
+                    self.source(records.position, records.chart, i),
                 )
 
         ready = np.flatnonzero(frozen[: len(self.datasets)])
@@ -207,7 +258,7 @@ class _Branches:
         if len(requests) > room:
             raise ValueError("Branch requests exceed max_chains.")
         allowed = set(eligible)
-        origins, points = [], []
+        origins, sources = [], []
         for i, req in enumerate(requests):
             parent, source = index(req.parent), index(req.source_round)
             if parent not in allowed:
@@ -236,19 +287,22 @@ class _Branches:
                     settle,
                 )
             )
-            points.append(point)
-        return tuple(origins), np.stack(points) if points else None
+            sources.append(point)
+        if not origins:
+            return (), None
+        return tuple(origins), jax.tree.map(lambda *rows: np.stack(rows), *sources)
 
-    def grow(self, state, chains, stats, keys, origins, points, shared_data):
+    def grow(self, state, chains, stats, keys, origins, sources, shared_data):
         parents = np.array([b.parent for b in origins], np.int32)
         lanes, chains, stats, keys = _grow(
             self.target,
+            self.centering,
             state.lanes,
             chains,
             stats,
             keys,
             parents,
-            points,
+            sources,
             self.key_words,
             shared_data,
         )
