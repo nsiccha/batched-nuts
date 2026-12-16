@@ -483,6 +483,8 @@ are fewer lanes than chains, so lanes take over new chains and new datasets on t
 on a 12-dimensional unit Gaussian at fixed step sizes 0.8, 0.874 and 0.88: the shares of
 trajectories with 3 and with 7 leapfrog steps agree within 0.03 (for example 0.488
 against CmdStan's 0.485 at 0.874, where the NumPyro criterion averages 31 steps).
+It also keeps every momentum of 96 chains on a funnel, reads Stan's rule literally from
+them, and finds the same decision after each of 96,000 leapfrog steps.
 `tests/test_refill.py` checks that the draws of a chain do not depend on the number of
 lanes or on the size of the buffer, and `tests/test_distribution.py` checks the moments
 of the draws on two normal targets.

@@ -121,11 +121,14 @@ class Lane(NamedTuple):
     leaf: Any  # index of the next leaf
     sub: Proposal
     sub_momentum_sum: Any
-    checkpoint_momentum: Any  # (max_depth, dim), see `_checkpoint_rows`
-    checkpoint_sum: Any  # (max_depth, dim)
-    # With Stan's criterion, (max_depth, dim): the momentum of the leaf before each
-    # stored one (for leaf 0, the end of the trajectory the subtree extends).
+    checkpoint_momentum: Any  # (rows, dim), see `_checkpoint_rows`
+    checkpoint_sum: Any  # (rows, dim)
+    # With Stan's criterion, (rows, dim): the momentum of the leaf before each stored one
+    # (for leaf 0, the end of the trajectory the subtree extends).
     checkpoint_previous: Any = None
+    # With Stan's criterion, (rows,): whether the block in the row above, up to and
+    # including the stored leaf, makes a U-turn (row 0 has none above and is not used).
+    checkpoint_turning: Any = None
 
 
 class Record(NamedTuple):
@@ -163,18 +166,44 @@ def _kinetic_energy(inverse_mass, momentum):
     return 0.5 * jnp.dot(inverse_mass * momentum, momentum)
 
 
-def _is_turning(inverse_mass, momentum_left, momentum_right, momentum_sum, stan=None):
-    """The generalized U-turn criterion for a stretch of trajectory (or a stack of them).
+def _end_products(inverse_mass, momentum_left, momentum_right, momentum_sum, stan):
+    """Per coordinate, the velocity at each end of a stretch times its summed momentum.
 
     `momentum_sum` includes both ends. Stan compares the end velocities with that sum;
     `blackjax.nuts` (from NumPyro) with the sum less half of each end (`stan` None).
     """
-    rho = momentum_sum - (momentum_right + momentum_left) / 2
-    if stan is not None:
-        rho = jnp.where(stan, momentum_sum, rho)
-    turning_left = jnp.sum(_velocity(inverse_mass, momentum_left) * rho, axis=-1) <= 0
-    turning_right = jnp.sum(_velocity(inverse_mass, momentum_right) * rho, axis=-1) <= 0
-    return turning_left | turning_right
+    rho = momentum_sum
+    if stan is None:
+        rho = momentum_sum - (momentum_right + momentum_left) / 2
+    return tuple(
+        _velocity(inverse_mass, end) * rho for end in (momentum_left, momentum_right)
+    )
+
+
+def _is_turning(inverse_mass, momentum_left, momentum_right, momentum_sum, stan=None):
+    """The generalized U-turn criterion for a stretch of trajectory."""
+    left, right = _end_products(
+        inverse_mass, momentum_left, momentum_right, momentum_sum, stan
+    )
+    return (jnp.sum(left, axis=-1) <= 0) | (jnp.sum(right, axis=-1) <= 0)
+
+
+def _are_turning(inverse_mass, stacks, stan):
+    """`_is_turning` for every row of several equally long stacks of stretches.
+
+    One reduction makes all the sums, in a single pass over the checkpoint tables. With
+    one reduction per sum, a GPU writes the momentum sums that they share to memory first.
+    """
+    products = [x for stack in stacks for x in _end_products(inverse_mass, *stack, stan)]
+    zero = jnp.zeros((), products[0].dtype)
+    sums = jax.lax.reduce(
+        tuple(products),
+        (zero,) * len(products),
+        lambda x, y: tuple(a + b for a, b in zip(x, y, strict=True)),
+        (products[0].ndim - 1,),
+    )
+    ends = [x <= 0 for x in sums]
+    return [left | right for left, right in zip(ends[::2], ends[1::2], strict=True)]
 
 
 def _checkpoint_rows(leaf):
@@ -182,10 +211,11 @@ def _checkpoint_rows(leaf):
 
     A subtree is checked for U-turns block by block: every balanced block of 2, 4, 8, ...
     consecutive leaves must not turn.  The blocks that end at an odd leaf start at even
-    leaves, and it is enough to remember max_depth of those: an even leaf stores its
-    momentum and the momentum sum up to it in row `last` (the number of blocks still
-    open before it), and an odd leaf closes the blocks stored in rows `first..last`.
-    An even leaf closes no block (`first > last`).
+    leaves, and few of those have to be remembered: an even leaf stores its momentum and
+    the momentum sum up to it in row `last` (the number of blocks still open before it),
+    and an odd leaf closes the blocks stored in rows `first..last`. An even leaf closes no
+    block (`first > last`). A subtree has at most 2**(max_depth - 1) leaves, so
+    max_depth - 1 rows are enough (one if max_depth is 1).
     """
     last = jax.lax.population_count(leaf >> 1)
     num_closing = jax.lax.population_count((~leaf & (leaf + 1)) - 1)
@@ -297,38 +327,41 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     # Does a balanced block of the subtree that ends at this leaf make a U-turn?
     first_row, last_row = _checkpoint_rows(lane.leaf)
     even = lane.leaf % 2 == 0
-    checkpoint_momentum = lane.checkpoint_momentum.at[last_row].set(
-        jnp.where(even, momentum, lane.checkpoint_momentum[last_row])
-    )
-    checkpoint_sum = lane.checkpoint_sum.at[last_row].set(
-        jnp.where(even, sub_momentum_sum, lane.checkpoint_sum[last_row])
-    )
+
+    def store(table, value):
+        return table.at[last_row].set(jnp.where(even, value, table[last_row]))
+
+    checkpoint_momentum = store(lane.checkpoint_momentum, momentum)
+    checkpoint_sum = store(lane.checkpoint_sum, sub_momentum_sum)
+    checkpoint_previous = lane.checkpoint_previous
+    checkpoint_turning = lane.checkpoint_turning
     stan = chain.uturn_stan
     block_sum = sub_momentum_sum - checkpoint_sum + checkpoint_momentum
-    block_turning = _is_turning(
-        inverse_mass, checkpoint_momentum, momentum, block_sum, stan
-    )
-    rows = jnp.arange(max_depth)
-    checkpoint_previous = lane.checkpoint_previous
+    stacks = [(checkpoint_momentum, momentum, block_sum)]
     if stan is not None:
         # Stan also checks each closing block of four or more leaves across the middle:
         # its left half with the first leaf of its right half, and its right half with
         # the last leaf of its left half. The right half of the block in row r is the
-        # block in row r + 1, which starts at the leaf after the left half's last one.
-        checkpoint_previous = checkpoint_previous.at[last_row].set(
-            jnp.where(even, start.momentum, checkpoint_previous[last_row])
+        # block in row r + 1, so both checks belong to the row of the right half.
+        checkpoint_previous = store(checkpoint_previous, start.momentum)
+        right_extended = block_sum + checkpoint_previous
+        stacks.append((checkpoint_previous, momentum, right_extended))
+    block_turning, *right_turning = _are_turning(inverse_mass, stacks, stan)
+    rows = jnp.arange(len(checkpoint_sum))
+    closing = (first_row <= rows) & (rows <= last_row)
+    sub_turning = jnp.any(block_turning & closing)
+    if stan is not None:
+        # The check of the left half is known when the right half starts, at the leaf
+        # stored in its row: it is made once there, for one row, and remembered.
+        above = jnp.maximum(last_row - 1, 0)
+        left_momentum = checkpoint_momentum[above]
+        left_extended = sub_momentum_sum - checkpoint_sum[above] + left_momentum
+        checkpoint_turning = store(
+            checkpoint_turning,
+            _is_turning(inverse_mass, left_momentum, momentum, left_extended, stan),
         )
-        half_momentum, half_sum, before_half = (
-            jnp.roll(table, -1, axis=0)
-            for table in (checkpoint_momentum, checkpoint_sum, checkpoint_previous)
-        )
-        left_extended = half_sum - checkpoint_sum + checkpoint_momentum
-        right_extended = sub_momentum_sum - half_sum + half_momentum + before_half
-        across = _is_turning(
-            inverse_mass, checkpoint_momentum, half_momentum, left_extended, True
-        ) | _is_turning(inverse_mass, before_half, momentum, right_extended, True)
-        block_turning = block_turning | (stan & across & (rows < last_row))
-    sub_turning = jnp.any(block_turning & (first_row <= rows) & (rows <= last_row))
+        across = checkpoint_turning | right_turning[0]
+        sub_turning |= jnp.any(across & closing & (rows > first_row))
 
     num_leaves = lane.leaf + 1
     sub_done = (num_leaves == 1 << lane.depth) | sub_turning | diverging
@@ -357,9 +390,9 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
         far = _where(forward, lane.left, lane.right).momentum
         first_leaf, near = checkpoint_momentum[0], checkpoint_previous[0]
         across = _is_turning(
-            inverse_mass, far, first_leaf, lane.momentum_sum + first_leaf, True
-        ) | _is_turning(inverse_mass, near, momentum, sub_momentum_sum + near, True)
-        turning = turning | (stan & across)
+            inverse_mass, far, first_leaf, lane.momentum_sum + first_leaf, stan
+        ) | _is_turning(inverse_mass, near, momentum, sub_momentum_sum + near, stan)
+        turning = turning | across
     depth = lane.depth + 1
     ended = sub_done & (diverging | turning | (depth == max_depth))
 
@@ -390,6 +423,7 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
         checkpoint_momentum=checkpoint_momentum,
         checkpoint_sum=checkpoint_sum,
         checkpoint_previous=checkpoint_previous,
+        checkpoint_turning=checkpoint_turning,
     )
     probabilities = (
         jnp.where(first, 1.0, leaf_probability),
@@ -538,7 +572,7 @@ def _empty_lanes(
     `step_jitter`: None, or the run's sampling step jitter, see `_transition_step`;
     `uturn_stan`: True for Stan's U-turn criterion, None for that of `blackjax.nuts`)."""
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
-    table = jnp.zeros((max_depth, dim), dtype)
+    table = jnp.zeros((max(max_depth - 1, 1), dim), dtype)
     index = jnp.int32(0)
     key = jax.random.key(0)
     end = Point(vector, vector, vector)
@@ -563,6 +597,7 @@ def _empty_lanes(
         checkpoint_momentum=table,
         checkpoint_sum=table,
         checkpoint_previous=None if uturn_stan is None else table,
+        checkpoint_turning=None if uturn_stan is None else jnp.zeros(len(table), bool),
     )
     initial_metric = (
         jax.tree.map(lambda x: jnp.asarray(x[0]), metric)

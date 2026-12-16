@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.1.28
+
+Gradient rounds are faster with Stan's U-turn criterion, the default since 0.1.19. That
+release had made rounds of a cheap log density 11 to 29% slower on a GPU, because the
+checks across the middle of each block repeated most of their arithmetic for every stored
+leaf in every round. One of the two is now made once, when the second half of the block
+starts, and the other shares the sums of the check of that half. On a normal distribution
+with 1,000 coordinates (NVIDIA RTX 5060 Ti, warmup, maximum depth 10, milliseconds per
+round of all chains, mean of two runs, and the difference from 0.1.3):
+
+| precision | chains | 0.1.3 | 0.1.27 | 0.1.28 |
+|---|---|---|---|---|
+| double | 64 | 0.424 | 0.548 (+29%) | 0.457 (+8%) |
+| | 256 | 1.495 | 1.823 (+22%) | 1.603 (+7%) |
+| single | 64 | 0.098 | 0.110 (+13%) | 0.097 (0%) |
+| | 256 | 0.337 | 0.375 (+11%) | 0.365 (+8%) |
+
+What remains is the cost of Stan's extra checks. The gradient of this target costs next to
+nothing, so a model with a costlier gradient loses and regains a smaller share.
+
+The draws do not change. They were equal bit for bit to those of 0.1.27 on a CPU and, with
+XLA's autotuning off and its deterministic operations on, on the GPU. Without those two
+settings, runs of one version on a GPU can differ in the last bits, as before.
+
 ## 0.1.27
 
 Children started from a warmup transition (`Branching(warmup_history=h)`) now start where
