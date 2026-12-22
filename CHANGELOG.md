@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.29
+
+`CheckedDensity(evaluate)` accepts a log density, gradient and signed 32-bit
+check code from a single evaluation. A positive code raises `DensityCheckError`
+before the affected batch reaches the caller. Its `failures` identify each job's
+first failing code, phase and round, including rejected proposals, warmup
+without draws and child initialization. Scalar densities keep their existing
+sampling behavior.
+
 ## 0.1.28
 
 Gradient rounds are faster with Stan's U-turn criterion, the default since 0.1.19. That

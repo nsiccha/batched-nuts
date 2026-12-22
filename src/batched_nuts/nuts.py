@@ -20,6 +20,7 @@ density itself).
 """
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import lru_cache, partial
 from operator import index
 from typing import Any, NamedTuple
@@ -40,6 +41,88 @@ DIVERGENCE_THRESHOLD = 1000
 # Folded into a transition's key to draw its step-size factor; distinct from the
 # PooledStreaming warmup jitter's tag, so the two never share a random number.
 _STEP_JITTER_TAG = 0x51E7
+
+
+@dataclass(frozen=True)
+class CheckedDensity:
+    """Supply one JAX evaluation returning (scalar value, gradient, scalar int32 code).
+
+    The arguments are the same as for a scalar log density. A positive code raises
+    DensityCheckError at the next host boundary, even for a rejected proposal.
+    """
+
+    evaluate: Callable
+
+
+class _Failure(NamedTuple):
+    job: int
+    code: int
+    phase: str
+    round: int
+
+
+class DensityCheckError(RuntimeError):
+    """The first positive check for each affected job is in `failures`."""
+
+    def __init__(self, failures):
+        self.failures = tuple(failures)
+        super().__init__(self.failures)
+
+    def __str__(self):
+        details = ", ".join(
+            f"job {f.job} (code {f.code}, {f.phase} round {f.round})" for f in self.failures
+        )
+        return f"Density check failed for {details}."
+
+
+def _evaluate(target, position, *args):
+    if not isinstance(target, CheckedDensity):
+        value, grad = jax.value_and_grad(target)(position, *args)
+        return value, grad, None
+    value, grad, code = target.evaluate(position, *args)
+    if jnp.shape(value) != () or jnp.shape(grad) != position.shape:
+        raise ValueError(
+            "CheckedDensity requires a scalar value and a position-shaped gradient."
+        )
+    code = jnp.asarray(code)
+    if code.shape != () or code.dtype != jnp.int32:
+        raise TypeError("CheckedDensity requires a scalar int32 code.")
+    return value, grad, code
+
+
+class _Check(NamedTuple):
+    """Keep the first failure independently of the trajectory and its proposal."""
+
+    code: Any
+    round: Any
+    sampling: Any
+
+    def advance(self, code, active, sampling):
+        track = active & (self.code <= 0)
+        return _Check(
+            jnp.where(track, code, self.code),
+            self.round + track,
+            jnp.where(track, sampling, self.sampling),
+        )
+
+
+def _raise_if_failed(lanes, chains, *, start=False, elapsed=0):
+    check = lanes.check
+    if check is None:
+        return
+    codes = np.asarray(check.code)
+    failed = np.flatnonzero(codes > 0)
+    if failed.size:
+        jobs, steps, sampling = jax.device_get((chains.job, check.round, check.sampling))
+        raise DensityCheckError(
+            _Failure(
+                int(jobs[i]),
+                int(codes[i]),
+                "initial" if start else "sampling" if sampling[i] else "warmup",
+                elapsed + int(steps[i]),
+            )
+            for i in failed
+        )
 
 
 class Jobs(NamedTuple):
@@ -135,6 +218,7 @@ class Lane(NamedTuple):
     # With Stan's criterion, (rows,): whether the block in the row above, up to and
     # including the stored leaf, makes a U-turn (row 0 has none above and is not used).
     checkpoint_turning: Any = None
+    check: _Check | None = None
 
 
 class Record(NamedTuple):
@@ -297,7 +381,9 @@ def _check_step_jitter(step_jitter):
     return None if step_jitter == 0 else float(step_jitter)
 
 
-def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=False):
+def _advance(
+    logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=False, sampling=True
+):
     """Take a leapfrog step, exposing the two proposal probabilities for warmup."""
     inverse_mass = chain.inverse_mass
 
@@ -307,7 +393,9 @@ def _advance(logdensity, max_depth, chain: Chain, lane: Lane, *, warmup_info=Fal
     step_size = lane.direction * _transition_step(chain, lane)
     momentum = start.momentum + step_size * 0.5 * start.grad
     position = start.position + step_size * _velocity(inverse_mass, momentum)
-    logp, grad = jax.value_and_grad(logdensity)(position, *_density_inputs(chain))
+    logp, grad, code = _evaluate(logdensity, position, *_density_inputs(chain))
+    if code is not None:
+        lane = lane._replace(check=lane.check.advance(code, lane.active, sampling))
     momentum = momentum + step_size * 0.5 * grad
     end = Point(position, momentum, grad)
 
@@ -482,6 +570,15 @@ def _iteration(logdensity, max_depth, chains: Chain, num_draws, state: State) ->
     )
 
 
+def _start_rounds(state):
+    # Report rounds relative to this call. The host adds its unbounded stream clock.
+    check = state.lanes.check
+    if check is not None:
+        check = check._replace(round=jnp.zeros_like(check.round))
+        state = state._replace(lanes=state.lanes._replace(check=check))
+    return state._replace(num_iterations=jnp.int32(0))
+
+
 def _loop(
     logdensity,
     max_depth,
@@ -500,8 +597,7 @@ def _loop(
     """
     num_lanes = state.lanes.active.shape[0]
     buffer_size = state.records.job.shape[0]
-    zero = jnp.int32(0)
-    state = state._replace(num_iterations=zero, num_evaluations=zero)
+    state = _start_rounds(state)._replace(num_evaluations=jnp.int32(0))
 
     def go_on(state):
         active = state.lanes.active
@@ -543,13 +639,16 @@ def _assign(logdensity, lanes: Lane, chains: Chain, take, job, jobs: Jobs, data)
 
 
 def _start_lanes(logdensity, lanes, chains, position):
-    logp, grad = jax.vmap(jax.value_and_grad(logdensity))(
+    logp, grad, code = jax.vmap(partial(_evaluate, logdensity))(
         position, *_density_inputs(chains)
     )
     taken = lanes._replace(
         active=jnp.ones_like(lanes.active),
         draw=jnp.zeros_like(lanes.draw),
         proposal=lanes.proposal._replace(position=position, logdensity=logp, grad=grad),
+        check=None
+        if code is None
+        else _Check(code, jnp.zeros_like(code), jnp.zeros_like(code, bool)),
     )
     return jax.vmap(_begin)(chains, taken)
 
@@ -561,7 +660,7 @@ def _refill(logdensity, state, chains, take, job, jobs, data, shared_data):
 
 
 @lru_cache(maxsize=16)
-def _compiled(logdensity: Callable, max_depth: int):
+def _compiled(logdensity: Callable | CheckedDensity, max_depth: int):
     refill = jax.jit(partial(_refill, logdensity), donate_argnums=(0, 1))
     loop = jax.jit(partial(_loop, logdensity, max_depth), donate_argnums=0)
     return refill, loop
@@ -577,6 +676,7 @@ def _empty_lanes(
     chart=None,
     step_jitter=None,
     uturn_stan=True,
+    checked=False,
 ):
     """Lanes without chains (`chart`: the jobs' charts, whose row shape the lanes take;
     `step_jitter`: None, or the run's sampling step jitter, see `_transition_step`;
@@ -608,6 +708,7 @@ def _empty_lanes(
         checkpoint_sum=table,
         checkpoint_previous=None if uturn_stan is None else table,
         checkpoint_turning=None if uturn_stan is None else jnp.zeros(len(table), bool),
+        check=_Check(index, index, False) if checked else None,
     )
     initial_metric = (
         jax.tree.map(lambda x: jnp.asarray(x[0]), metric)
@@ -648,9 +749,19 @@ def _empty(
     chart=None,
     step_jitter=None,
     uturn_stan=True,
+    checked=False,
 ):
     lanes, chains = _empty_lanes(
-        num_lanes, dim, dtype, max_depth, data, metric, chart, step_jitter, uturn_stan
+        num_lanes,
+        dim,
+        dtype,
+        max_depth,
+        data,
+        metric,
+        chart,
+        step_jitter,
+        uturn_stan,
+        checked,
     )
     index = jnp.int32(0)
     scalar, vector = jnp.zeros((), dtype), jnp.zeros(dim, dtype)
@@ -675,6 +786,8 @@ def _bind_shared_data(logdensity, shared_data):
     # Called inside jit: shared_data is a runtime operand outside the per-lane vmap.
     if shared_data is None:
         return logdensity
+    if isinstance(logdensity, CheckedDensity):
+        return CheckedDensity(_bind_shared_data(logdensity.evaluate, shared_data))
     return lambda position, _, *chart: logdensity(position, shared_data, *chart)
 
 
@@ -717,6 +830,9 @@ def _dataset_indices(indices, data, num_jobs):
 
 
 def _prepare_queue(logdensity, jobs, data):
+    checked = isinstance(logdensity, CheckedDensity)
+    if checked:
+        logdensity = logdensity.evaluate
     position = np.asarray(jobs.position)
     if not np.issubdtype(position.dtype, np.floating):
         raise TypeError("`jobs.position` must be a floating point array.")
@@ -757,7 +873,7 @@ def _prepare_queue(logdensity, jobs, data):
         dataset=dataset,
         chart=chart,
     )
-    return logdensity, queue
+    return CheckedDensity(logdensity) if checked else logdensity, queue
 
 
 def _assignment(active, queue, next_job):
@@ -771,7 +887,7 @@ def _assignment(active, queue, next_job):
 
 
 def sample(
-    logdensity: Callable,
+    logdensity: Callable | CheckedDensity,
     jobs: Jobs,
     num_draws: int,
     *,
@@ -791,6 +907,7 @@ def sample(
         `logdensity(position, data_slice)` when `data` is given.  `position` is a vector.
         With `jobs.chart`, the chain's chart follows the position:
         `logdensity(position, chart)` or `logdensity(position, chart, data_slice)`.
+        Alternatively pass a `CheckedDensity` with the same arguments.
     jobs
         The chains: keys, positions, step sizes and inverse mass diagonals or factors.
         Transition `t` of a chain uses the key `jax.random.fold_in(key, t)`.
@@ -886,6 +1003,7 @@ def sample(
         queue.chart,
         step_jitter,
         uturn_stan,
+        isinstance(logdensity, CheckedDensity),
     )
     next_job = num_iterations = num_evaluations = 0
     while True:
@@ -893,7 +1011,9 @@ def sample(
         if assignment is not None:
             take, job, rows, next_job = assignment
             state, chains = refill(state, chains, take, job, rows, data, shared_data)
+            _raise_if_failed(state.lanes, chains, start=True, elapsed=num_iterations)
         state = loop(state, chains, shared_data, jnp.int32(num_draws), next_job < num_jobs)
+        _raise_if_failed(state.lanes, chains, elapsed=num_iterations)
         num_iterations += int(state.num_iterations)
         num_evaluations += int(state.num_evaluations)
         done = not np.any(state.lanes.active)

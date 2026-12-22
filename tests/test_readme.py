@@ -24,6 +24,12 @@ def test_usage_example():
     assert np.abs(error).max() < 1.0
     assert np.abs(error.mean(axis=0)).max() < 0.05
 
+    checked = re.search(
+        r"```python\n(def evaluate\(position, data\).*?)```", README, re.DOTALL
+    )
+    exec(checked.group(1), names)
+    np.testing.assert_array_equal(names["draws"].position, draws.position[:, :10])
+
 
 def test_warmup_endpoint_example_skips_a_parent_without_one():
     pattern = r"```python\n(def choose_warmup_endpoints.*?)```"

@@ -11,6 +11,7 @@ import numpy as np
 
 from batched_nuts.branching import Branching, BranchOrigin, _Branches, _History
 from batched_nuts.nuts import (
+    CheckedDensity,
     Jobs,
     Record,
     _bind_shared_data,
@@ -23,6 +24,8 @@ from batched_nuts.nuts import (
     _empty,
     _prepare_data,
     _prepare_queue,
+    _raise_if_failed,
+    _start_rounds,
     _write_records,
 )
 from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation, PooledStreaming
@@ -120,7 +123,7 @@ def _mixed_loop(
     ):
         # `elapsed` counts the rounds before this call: the stream's clock, which the
         # saved warmup transitions are dated on.
-        state = state._replace(num_iterations=jnp.int32(0))
+        state = _start_rounds(state)
         if not observe:
             state = state._replace(num_records=jnp.int32(0))
         step = partial(
@@ -194,6 +197,10 @@ def _mixed_loop(
 
         def condition(carry):
             running = go_on(carry)
+            # Pooled adaptation has no deadline and may never produce a draw.
+            check = carry[0].lanes.check
+            if check is not None and isinstance(schedule, PooledStreaming):
+                running &= ~jnp.any(check.code > 0)
             if observe:
                 events = carry[3]
                 running &= ~jnp.any(events.closed | events.divergent)
@@ -348,6 +355,8 @@ def sample_batches(
     own factor, uniform in [1 - j, 1 + j], as in `sample`. Warmup transitions are not
     jittered (PooledStreaming has its own `jitter`); branched children inherit it.
     `uturn` selects the U-turn criterion of warmup and sampling, as in `sample`.
+    With `CheckedDensity`, a positive code raises `DensityCheckError` before
+    delivering events or draws from the affected round loop.
     """
     yield from _prepare_stream(
         logdensity,
@@ -518,6 +527,7 @@ def _prepare_stream(
             queue.chart,
             step_jitter,
             uturn_stan,
+            isinstance(target, CheckedDensity),
         )
         # Placeholders: startup replaces the adaptation state of every lane.
         stats = None
@@ -562,6 +572,8 @@ def _prepare_stream(
         outputs = _output_shapes(traced, placement, startup)
     else:
         outputs = refill(*inputs)
+        lanes = outputs[0].lanes if schedule is None else outputs[0]
+        _raise_if_failed(lanes, outputs[1], start=True)
 
     del inputs
     deliver_events = mixed_kernel = None
@@ -722,11 +734,12 @@ def _round_batches(
         if step is loop:
             state = result
             del result
-            rounds += int(state.num_iterations)
         else:
             state, chains, stats, *diagnostics = result
             del result
-            rounds += int(state.num_iterations)
+        _raise_if_failed(state.lanes, chains, elapsed=rounds)
+        rounds += int(state.num_iterations)
+        if step is not loop:
             round_args = (stats, *round_args[1:])
             current_failures = np.asarray(stats.failed)
             new_failures = np.flatnonzero(current_failures & ~failed)

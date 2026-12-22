@@ -12,6 +12,7 @@ import numpy as np
 
 from batched_nuts.metric import MetricFactor
 from batched_nuts.nuts import (
+    CheckedDensity,
     Jobs,
     _advance,
     _assign,
@@ -24,6 +25,7 @@ from batched_nuts.nuts import (
     _empty_lanes,
     _prepare_data,
     _prepare_queue,
+    _raise_if_failed,
     _where,
 )
 from batched_nuts.policy import (
@@ -1062,12 +1064,14 @@ def _stream_step(
     """
     centering = schedule.centering
     chain = _tuned(chain, stats, centering)
+    sampling = stats.phase > 0
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
         logdensity,
         max_depth,
-        _unjittered_while_warming(chain, stats.phase > 0),
+        _unjittered_while_warming(chain, sampling),
         lane,
         warmup_info=True,
+        sampling=sampling,
     )
     fit = stats.fit
     dtype = fit.weight.dtype
@@ -1262,12 +1266,14 @@ def _warm_step(
             save_history=save_history,
         )
     chain = _tuned(chain, stats)
+    sampling = stats.phase >= budgets.size
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
         logdensity,
         max_depth,
-        _unjittered_while_warming(chain, stats.phase >= budgets.size),
+        _unjittered_while_warming(chain, sampling),
         lane,
         warmup_info=True,
+        sampling=sampling,
     )
     phase = stats.phase
     last = budgets.size - 1
@@ -1381,7 +1387,12 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
         keys = jax.vmap(jax.random.split)(jax.random.wrap_key_data(rows.key))
         rows = rows._replace(key=jax.random.key_data(keys[:, 0]))
         target = _bind_shared_data(logdensity, shared_data)
+        previous = lanes.check
         lanes, chains = _assign(target, lanes, chains, take, job, rows, data)
+        if previous is not None:
+            # With jobs waiting, the loop returns as soon as a lane becomes idle.
+            # Its next job starts on the same batched round clock.
+            lanes = lanes._replace(check=lanes.check._replace(round=previous.round))
         if isinstance(policy, DiagonalAdaptation) and policy.initial == "gradient":
             grad = jnp.abs(lanes.proposal.grad)
             limits = jnp.finfo(grad.dtype)
@@ -1430,7 +1441,10 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
 
         def busy(state):
             active = state[0].active
-            return jnp.any(active) & (~waiting | jnp.all(active == active_at_start))
+            running = jnp.any(active) & (~waiting | jnp.all(active == active_at_start))
+            if state[0].check is not None:
+                running &= ~jnp.any(state[0].check.code > 0)
+            return running
 
         return jax.lax.while_loop(busy, iteration, (lanes, stats))
 
@@ -1636,6 +1650,8 @@ def warmup(
     As in `sample`, pass one shared dataset directly as `data`, or select rows
     from a table with `jobs.dataset`. The frozen jobs retain this choice.
     `uturn` selects the U-turn criterion of the warmup transitions, as in `sample`.
+    A `CheckedDensity` raises `DensityCheckError` on a positive code during
+    initialization or adaptation, including discarded transitions.
     """
     uturn_stan = _check_uturn(uturn)
     logdensity, queue, width, budgets, policy, schedule, max_depth = _prepare_warmup(
@@ -1665,6 +1681,7 @@ def warmup(
         queue.inverse_mass,
         queue.chart,
         uturn_stan=uturn_stan,
+        checked=isinstance(logdensity, CheckedDensity),
     )
     # Placeholders: the first refill replaces the state of every lane.
     stats = _initial_lanes(policy, schedule, lanes, chains)
@@ -1692,6 +1709,7 @@ def warmup(
             lanes, chains, stats, sample_keys, valid = refill(
                 lanes, chains, stats, take, ids, rows, data, shared_data
             )
+            _raise_if_failed(lanes, chains, start=True)
             bad = ids[take & ~np.asarray(valid)]
             if len(bad):
                 raise ValueError(
@@ -1709,6 +1727,7 @@ def warmup(
             jnp.asarray(target_acceptance, dtype),
             next_job < n_jobs,
         )
+        _raise_if_failed(lanes, chains)
         remaining = np.asarray(lanes.active)
         if isinstance(schedule, AdaptiveWindows):
             failed = job_ids[active & np.asarray(stats.failed)]

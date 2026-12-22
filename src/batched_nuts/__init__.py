@@ -3,7 +3,7 @@
 from batched_nuts.branching import Branch, Branching, BranchOrigin, Parent
 from batched_nuts.charted import ChartedModule, charted_module
 from batched_nuts.metric import MetricFactor
-from batched_nuts.nuts import Draws, Jobs, sample
+from batched_nuts.nuts import CheckedDensity, DensityCheckError, Draws, Jobs, sample
 from batched_nuts.policy import (
     AdaptiveWindows,
     Centering,
@@ -31,6 +31,8 @@ __all__ = [
     "BranchOrigin",
     "Centering",
     "ChartedModule",
+    "CheckedDensity",
+    "DensityCheckError",
     "Parent",
     "DiagonalAdaptation",
     "FixedWindows",

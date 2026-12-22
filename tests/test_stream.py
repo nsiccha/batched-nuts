@@ -7,6 +7,7 @@ import pytest
 
 from batched_nuts import (
     AdaptiveWindows,
+    CheckedDensity,
     DiagonalAdaptation,
     FixedWindows,
     Jobs,
@@ -388,6 +389,8 @@ def test_summary_and_evidence_availability_for_other_warmup_policies(structured)
     "mode,dtype,capacity",
     [
         ("fitted", np.float32, 7),
+        ("checked_fitted", np.float32, 7),
+        ("checked_diagonal", np.float64, 8),
         ("diagonal", np.float64, None),
         ("structured", np.float64, 8),
         ("auto_mesh", np.float32, 8),
@@ -402,6 +405,11 @@ def test_lower_sample_batches_matches_stream_calls(monkeypatch, mode, dtype, cap
 
     def target(q, data):
         return density(q - data["mean"])
+
+    if mode.startswith("checked_"):
+        mode = mode.removeprefix("checked_")
+        evaluate = jax.value_and_grad(target)
+        target = CheckedDensity(lambda q, data: (*evaluate(q, data), jnp.int32(0)))
 
     position = np.zeros((2, 4), dtype)
     metric = np.ones_like(position)

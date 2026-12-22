@@ -114,6 +114,52 @@ also shares a single row when all jobs select it. These rules apply to `sample`,
 A log density without data takes the position only: `sample(logdensity, jobs, num_draws)`.
 Without `num_lanes`, all chains run at once.
 
+## Reporting model check failures
+
+A gradient can fail a model check at a point that NUTS discards. Checking only
+the retained draws misses that failure. To report it, pass `CheckedDensity(evaluate)`
+in place of the scalar log density. The JAX function takes the same arguments,
+including any chart and data, and returns three results in one call. They are the
+scalar log density, its gradient with respect to the position, and a scalar
+`int32` code. The sampler uses the gradient directly.
+
+For example, the normal target above has a finite gradient at every finite
+position for valid scales. This evaluator assigns code 1 to a nonfinite gradient.
+
+```python
+def evaluate(position, data):
+    value, grad = jax.value_and_grad(logdensity)(position, data)
+    code = jnp.int32(~jnp.all(jnp.isfinite(grad)))
+    return value, grad, code
+
+
+target = batched_nuts.CheckedDensity(evaluate)
+try:
+    draws = batched_nuts.sample(target, jobs, num_draws=10, data=data, num_lanes=32)
+except batched_nuts.DensityCheckError as error:
+    for failure in error.failures:
+        print(failure.job, failure.code, failure.phase, failure.round)
+    raise
+```
+
+Only a **positive code** signals a failed check. The model defines its meaning.
+With a zero or negative code, the usual rules for numerical errors, points outside
+the support and divergences still apply.
+
+`sample`, `warmup` and `sample_batches` raise `DensityCheckError` at the next
+return from the device, before delivering that call's events or draws. Earlier
+batches remain available. This includes checks during warmup with no draws and
+during a child's discarded settling transitions. Each entry in `error.failures`
+gives the first positive code for one affected job, even if its proposal was
+rejected. The job is the zero-based chain index. The phase is `"initial"`,
+`"warmup"` or `"sampling"`. Rounds count batched leapfrog steps from the start
+of the run. Initial checks occur at round zero or, for a queued chain or a
+child, at the round of admission.
+
+Checked runs keep one check record per lane and require no Python callback
+per evaluation. `lower_sample_batches` accepts the same wrapper for inspecting
+the compiled programs without running them.
+
 ## Optional diagonal warmup
 
 Give each chain an initial step size and positive diagonal inverse mass in `jobs`.

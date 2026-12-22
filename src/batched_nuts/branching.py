@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from batched_nuts.nuts import _bind_shared_data, _start_lanes
+from batched_nuts.nuts import _bind_shared_data, _raise_if_failed, _start_lanes
 from batched_nuts.warmup import _rechart_position
 
 if TYPE_CHECKING:
@@ -306,6 +306,7 @@ class _Branches:
             self.key_words,
             shared_data,
         )
+        _raise_if_failed(lanes, chains, start=True, elapsed=origins[0].admission_round)
         self.width += len(origins)
         self.settling = np.r_[self.settling, [b.settle for b in origins]]
         if self.width == self.policy.max_chains:
