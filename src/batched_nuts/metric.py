@@ -143,3 +143,10 @@ def _momentum(metric, noise):
     if isinstance(metric, MetricFactor):
         return _apply(metric, noise, transpose=True, solve=True)
     return (1 / jnp.sqrt(metric)) * noise
+
+
+def _kinetic_energy(metric, momentum):
+    if isinstance(metric, MetricFactor):
+        whitened = _apply(metric, momentum, transpose=True)
+        return 0.5 * jnp.dot(whitened, whitened)
+    return 0.5 * jnp.dot(metric * momentum, momentum)

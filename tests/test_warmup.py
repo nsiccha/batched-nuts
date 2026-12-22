@@ -32,14 +32,7 @@ def test_refill_reuses_trajectory_storage_and_preserves_results(policy):
     rows = Jobs(keys, position, np.full(width, 0.1), metric)
     lanes, chains = _empty_lanes(width, dim, position.dtype, depth, None, metric)
     schedule = FixedWindows((3,), 2)
-    stats = _initial_lanes(
-        lanes.proposal.position,
-        lanes.proposal.grad,
-        chains.step_size,
-        chains.inverse_mass,
-        n_windows=len(schedule.lengths()),
-        policy=policy,
-    )
+    stats = _initial_lanes(policy, schedule, lanes, chains)
     shared = jnp.arange(dim, dtype=position.dtype)
 
     def density(x, mean):

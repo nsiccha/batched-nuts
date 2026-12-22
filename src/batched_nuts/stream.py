@@ -16,6 +16,7 @@ from batched_nuts.nuts import (
     _bind_shared_data,
     _broadcast_data,
     _chain_data,
+    _check_max_depth,
     _check_step_jitter,
     _check_uturn,
     _compiled,
@@ -26,7 +27,7 @@ from batched_nuts.nuts import (
 )
 from batched_nuts.policy import AdaptiveWindows, DiagonalAdaptation, PooledStreaming
 from batched_nuts.warmup import (
-    _centering_chart,
+    _centering,
     _compiled_warmup,
     _initial_lanes,
     _prepare_warmup,
@@ -180,15 +181,15 @@ def _mixed_loop(
             clear = jnp.zeros_like(stats.failed)
             zero = jnp.zeros_like(stats.phase)
             initial = _StepEvents(
-                clear,
-                clear,
-                zero,
-                zero,
-                zero,
-                zero,
-                clear,
-                jnp.zeros_like(stats.step) if diagonal_monitor or streaming else None,
-                stats.fit.window if diagonal_monitor and window_evidence else None,
+                closed=clear,
+                divergent=clear,
+                phase=zero,
+                evaluations=zero,
+                transitions=zero,
+                divergences=zero,
+                stable=clear,
+                span=jnp.zeros_like(stats.step) if diagonal_monitor or streaming else None,
+                evidence=stats.fit.window if diagonal_monitor and window_evidence else None,
             )
 
         def condition(carry):
@@ -456,9 +457,7 @@ def _prepare_stream(
         raise ValueError("include_window_evidence requires an on_warmup callback.")
     if include_window_evidence and isinstance(schedule, PooledStreaming):
         raise ValueError("PooledStreaming has no metric windows to report evidence from.")
-    max_depth = index(max_depth)
-    if not 1 <= max_depth <= 30:
-        raise ValueError("max_depth must be between 1 and 30.")
+    max_depth = _check_max_depth(max_depth)
     if max_rounds is not None and index(max_rounds) < 0:
         raise ValueError("max_rounds must be nonnegative.")
     if rounds_per_batch is not None and index(rounds_per_batch) < 1:
@@ -496,10 +495,10 @@ def _prepare_stream(
         raise ValueError("The buffer must hold at least one simultaneous draw per chain.")
     if branching is not None and not isinstance(branching, Branching):
         raise TypeError("branching must be a Branching policy.")
+    centering = _centering(schedule)
     branches = None
     if branching is not None:
         datasets = np.zeros(width, np.int32) if queue.dataset is None else queue.dataset
-        centering = getattr(schedule, "centering", None)
         branches = _Branches(branching, datasets, buffer_size, target, centering)
     if max_rounds == 0:
         return None if lower else iter(())
@@ -520,18 +519,10 @@ def _prepare_stream(
             step_jitter,
             uturn_stan,
         )
+        # Placeholders: startup replaces the adaptation state of every lane.
         stats = None
         if schedule is not None:
-            stats = _initial_lanes(
-                state.lanes.proposal.position,
-                state.lanes.proposal.grad,
-                chains.step_size,
-                chains.inverse_mass,
-                _centering_chart(schedule, chains),
-                n_windows=len(lengths),
-                policy=policy,
-                streaming=isinstance(schedule, PooledStreaming),
-            )
+            stats = _initial_lanes(policy, schedule, state.lanes, chains)
         return state, chains, stats
 
     if lower:

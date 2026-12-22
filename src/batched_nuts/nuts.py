@@ -28,7 +28,13 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from batched_nuts.metric import MetricFactor, _apply, _momentum, _validate_factor, _velocity
+from batched_nuts.metric import (
+    MetricFactor,
+    _kinetic_energy,
+    _momentum,
+    _validate_factor,
+    _velocity,
+)
 
 DIVERGENCE_THRESHOLD = 1000
 # Folded into a transition's key to draw its step-size factor; distinct from the
@@ -159,13 +165,6 @@ def _where(condition, a, b):
     return jax.tree.map(lambda x, y: jnp.where(condition, x, y), a, b)
 
 
-def _kinetic_energy(inverse_mass, momentum):
-    if isinstance(inverse_mass, MetricFactor):
-        whitened = _apply(inverse_mass, momentum, transpose=True)
-        return 0.5 * jnp.dot(whitened, whitened)
-    return 0.5 * jnp.dot(inverse_mass * momentum, momentum)
-
-
 def _end_products(inverse_mass, momentum_left, momentum_right, momentum_sum, stan):
     """Per coordinate, the velocity at each end of a stretch times its summed momentum.
 
@@ -253,6 +252,11 @@ def _begin_doubling(lane: Lane) -> Lane:
     )
 
 
+def _begin(chain: Chain, lane: Lane) -> Lane:
+    """Begin a chain's first transition, and its first subtree, at the lane's state."""
+    return _begin_doubling(_begin_transition(chain, lane))
+
+
 def _transition_step(chain: Chain, lane: Lane):
     """The step size of the lane's current transition.
 
@@ -274,6 +278,14 @@ def _check_uturn(uturn):
     if uturn not in ("stan", "numpyro"):
         raise ValueError('uturn must be "stan" or "numpyro".')
     return True if uturn == "stan" else None
+
+
+def _check_max_depth(max_depth):
+    """The largest number of doublings as an int: 1 to 30, so step counts fit in int32."""
+    max_depth = index(max_depth)
+    if not 1 <= max_depth <= 30:
+        raise ValueError("max_depth must be between 1 and 30.")
+    return max_depth
 
 
 def _check_step_jitter(step_jitter):
@@ -539,9 +551,7 @@ def _start_lanes(logdensity, lanes, chains, position):
         draw=jnp.zeros_like(lanes.draw),
         proposal=lanes.proposal._replace(position=position, logdensity=logp, grad=grad),
     )
-    return jax.vmap(lambda chain, lane: _begin_doubling(_begin_transition(chain, lane)))(
-        chains, taken
-    )
+    return jax.vmap(_begin)(chains, taken)
 
 
 def _refill(logdensity, state, chains, take, job, jobs, data, shared_data):
@@ -826,9 +836,7 @@ def sample(
     num_draws = index(num_draws)
     if not 0 <= num_draws <= np.iinfo(np.int32).max:
         raise ValueError("num_draws must be nonnegative and fit in int32.")
-    max_depth = index(max_depth)
-    if not 1 <= max_depth <= 30:
-        raise ValueError("max_depth must be between 1 and 30.")
+    max_depth = _check_max_depth(max_depth)
     if num_lanes is not None:
         num_lanes = index(num_lanes)
         if num_lanes < 1:
@@ -861,9 +869,9 @@ def sample(
         records = jax.tree.map(
             lambda x: np.asarray(x)[: int(state.num_records)], state.records
         )
-        for name, values in records._asdict().items():
-            if name not in ("job", "draw", "chart"):
-                getattr(draws, name)[records.job, records.draw] = values
+        for name in Record._fields:
+            if name in Draws._fields:  # what a record tells about its draw
+                getattr(draws, name)[records.job, records.draw] = getattr(records, name)
         return state._replace(num_records=jnp.zeros((), jnp.int32))
 
     refill, loop = _compiled(logdensity, max_depth)

@@ -8,6 +8,10 @@ import numpy as np
 
 from batched_nuts.metric import MetricFactor, _apply, _reflect
 
+# Folded into a chain's key for the draws that choose which transitions a full window
+# keeps, so they are independent of the transitions' own.
+_WINDOW_TAG = 0x57494E44
+
 
 def _prepare_factor(metric, max_reflections):
     if not isinstance(metric, MetricFactor):
@@ -188,7 +192,7 @@ def _update_window(
         count <= capacity,
         count - 1,
         jax.random.randint(
-            jax.random.fold_in(jax.random.fold_in(key, 0x57494E44), lane.draw),
+            jax.random.fold_in(jax.random.fold_in(key, _WINDOW_TAG), lane.draw),
             (),
             0,
             jnp.maximum(count, 1),

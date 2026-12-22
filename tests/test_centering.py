@@ -12,7 +12,7 @@ from batched_nuts.warmup import _centering_target, _rechart
 
 def charted(model, groups, prior, declared):
     """`model`, written with its effects in the `declared` chart, as a density in chart c:
-    effects `c * mu + z * exp(c * log_scale)` (the benchmark harness's `to_model`)."""
+    effects `c * mu + z * exp(c * log_scale)`."""
     groups = np.asarray(groups)
 
     def density(q, c, *data):
@@ -58,8 +58,8 @@ def test_rechart_is_the_density_in_the_new_chart():
 
 
 def test_centering_rule_is_the_initializers():
-    """moments/centering_rule.py's c_target, with the relative variance v exp(-2 c l) of
-    an effect whose data precision is lambda: 1 / (1 + lambda exp(2 l))."""
+    """The moment initializer's target chart, written with the relative variance
+    v exp(-2 c l) of an effect whose data precision is lambda: 1 / (1 + lambda exp(2 l))."""
 
     def reference(v_chart, log_scale, sd, c, z_low=3.29):
         c_info = np.clip(1 - v_chart * np.exp(-2 * c * log_scale), 0, 1)

@@ -1,5 +1,7 @@
-"""Per-chain diagonal metric and step-size adaptation, batched by leapfrog step."""
+"""Metric and step-size adaptation, per chain or pooled over chains, batched by leapfrog
+step."""
 
+from dataclasses import fields
 from functools import lru_cache, partial
 from operator import index
 from typing import Any, NamedTuple
@@ -14,10 +16,10 @@ from batched_nuts.nuts import (
     _advance,
     _assign,
     _assignment,
-    _begin_doubling,
+    _begin,
     _begin_next,
-    _begin_transition,
     _bind_shared_data,
+    _check_max_depth,
     _check_uturn,
     _empty_lanes,
     _prepare_data,
@@ -209,6 +211,12 @@ _STEP_GROWTH = 4.0
 # size by a factor between 0.5 (rejected outright) and 1.8 (accepted in full).
 _OWN_GAIN = 0.75
 _BISECTIONS = 32  # of the range of the chains' values, for their median
+# Folded into a transition's key to draw PooledStreaming's `jitter` of its step size;
+# distinct from the sampling step jitter's tag (`nuts._STEP_JITTER_TAG`).
+_WARMUP_JITTER_TAG = 0x7A11
+# What PooledStreaming reads of a DiagonalAdaptation. It updates its pooled estimates
+# every round from all their history, so it has no use for the other fields.
+_POOLED_FIELDS = ("evidence", "estimator", "initial", "shrinkage")
 
 
 class Adaptation(NamedTuple):
@@ -244,30 +252,30 @@ def _initial(
         none = jnp.zeros((), position.dtype)
         log_metric, log_step = jnp.log(metric), jnp.log(step)
         fit = StreamFit(
-            TreeEvidence(point, point, Indices(zero, zero, zero, zero)),
-            Moments(point.mean, jnp.zeros_like(point.mean)),
-            none,
-            none,
-            log_metric,
-            log_metric,
-            log_metric,
-            none,
-            none,
-            none,
-            log_step,
-            log_step,
-            none,
-            none,
-            none,
-            point,
-            none,
-            none,
-            jnp.zeros((), jnp.int32),
-            jnp.zeros((), jnp.int32),
-            jnp.zeros((), jnp.int32),
-            jnp.exp(-2 * log_step),
-            -2 * log_step,
-            jnp.zeros((), jnp.bool_),
+            tree=TreeEvidence(point, point, Indices(zero, zero, zero, zero)),
+            moments=Moments(point.mean, jnp.zeros_like(point.mean)),
+            weight=none,
+            count=none,
+            prior=log_metric,
+            log_metric=log_metric,
+            metric_lag=log_metric,
+            inverse_step=none,
+            step_weight=none,
+            step_count=none,
+            log_step=log_step,
+            step_lag=log_step,
+            metric_since=none,
+            step_since=none,
+            own_weight=none,
+            own_moments=point,
+            own_reports=none,
+            own_steps=none,
+            own_metric_since=jnp.zeros((), jnp.int32),
+            own_step_since=jnp.zeros((), jnp.int32),
+            own_start=jnp.zeros((), jnp.int32),
+            own_step=jnp.exp(-2 * log_step),
+            anchor=-2 * log_step,
+            settled=jnp.zeros((), jnp.bool_),
         )
         if chart is not None:  # PooledStreaming with a Centering
             empty = jnp.zeros_like(chart)
@@ -286,32 +294,52 @@ def _initial(
         tree = TreeEvidence(point, point, Indices(zero, zero, zero, zero))
         start = Evidence(point, jnp.int32(include_initial))
         fit = DiagonalState(
-            tree,
-            start,
-            start,
-            zero,
-            zero,
-            _empty_evidence(point),
-            jnp.full_like(position, jnp.nan),
+            tree=tree,
+            active=start,
+            background=start,
+            switch_work=zero,
+            update_work=zero,
+            window=_empty_evidence(point),
+            last_shape=jnp.full_like(position, jnp.nan),
         )
     counts = jnp.zeros(n_windows, jnp.int32)
     return Adaptation(
-        step, metric, _start_dual(step), 0 * step, fit, zero, False, counts, counts, counts
+        step=step,
+        metric=metric,
+        dual=_start_dual(step),
+        symmetric_sum=0 * step,
+        fit=fit,
+        phase=zero,
+        failed=False,
+        evaluations=counts,
+        transitions=counts,
+        divergences=counts,
     )
 
 
-def _initial_lanes(position, grad, step, metric, chart=None, **options):
-    """`_initial` for every lane; `chart` holds the lanes' charts with a Centering."""
-    if chart is None:
-        return jax.vmap(partial(_initial, **options))(position, grad, step, metric)
-    return jax.vmap(lambda *args: _initial(*args[:4], chart=args[4], **options))(
-        position, grad, step, metric, chart
+def _centering(schedule):
+    """The Centering a schedule learns, or None: only PooledStreaming can have one."""
+    return getattr(schedule, "centering", None)
+
+
+def _initial_lanes(policy, schedule, lanes, chains):
+    """Every lane's adaptation state under `policy` and `schedule` at the start of its
+    chain: `_initial` at the lane's state, with the chain's step size, metric and, when
+    the schedule learns a centering, chart."""
+    start = lanes.proposal
+    chart = None if _centering(schedule) is None else chains.chart
+    initial = partial(
+        _initial,
+        n_windows=len(schedule.lengths()),
+        include_initial=getattr(policy, "include_initial", False),
+        policy=policy,
+        streaming=isinstance(schedule, PooledStreaming),
     )
-
-
-def _centering_chart(schedule, chains):
-    """The lanes' charts when the schedule learns a centering, else None."""
-    return chains.chart if getattr(schedule, "centering", None) is not None else None
+    return jax.vmap(
+        lambda position, grad, step, metric, chart: initial(
+            position, grad, step, metric, chart=chart
+        )
+    )(start.position, start.grad, chains.step_size, chains.inverse_mass, chart)
 
 
 def _log_diagonal(var, estimator):
@@ -913,7 +941,7 @@ def _own_clocks(fit, old, done, ended, restart):
     return fit, short
 
 
-def _tuned(chain, stats, centering):
+def _tuned(chain, stats, centering=None):
     """The chain with the step size, metric and (with a Centering) chart in `stats`."""
     chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
     return chain if centering is None else chain._replace(chart=stats.fit.chart)
@@ -925,6 +953,84 @@ def _unjittered_while_warming(chain, sampling):
     if chain.step_jitter is None:
         return chain
     return chain._replace(step_jitter=jnp.where(sampling, chain.step_jitter, 0))
+
+
+def _acceptance(acceptance, stats, rec, delta, final=True):
+    """The acceptance statistic of the lane's trajectory so far, and the running sum of
+    the symmetric one: "mean" is the tree's, "symmetric" the mean over its leaves of
+    `2 / (1 + exp(|energy error|))`, and "late_symmetric" the latter in the `final`
+    window only."""
+    alpha = rec.acceptance_rate
+    symmetric_sum = stats.symmetric_sum
+    if acceptance != "mean":
+        symmetric_sum += 2 * jax.nn.sigmoid(-jnp.abs(delta))
+        symmetric = symmetric_sum / rec.num_integration_steps
+        late = acceptance == "late_symmetric"
+        alpha = jnp.where(final, symmetric, alpha) if late else symmetric
+    return alpha, symmetric_sum
+
+
+def _counted(stats, window, steps, ended, divergent):
+    """The counts of `window` after a leapfrog: `steps` more gradients, and a transition
+    (a divergent one) when the trajectory `ended`."""
+    return dict(
+        evaluations=stats.evaluations.at[window].add(steps),
+        transitions=stats.transitions.at[window].add(ended.astype(jnp.int32)),
+        divergences=stats.divergences.at[window].add((ended & divergent).astype(jnp.int32)),
+    )
+
+
+def _finish_step(
+    chain,
+    lane,
+    stats,
+    next_stats,
+    rec,
+    ended,
+    *,
+    finishing,
+    restart,
+    doubling,
+    stream,
+    centering=None,
+    failed=None,
+    warming=None,
+    sampling_key=None,
+    event=None,
+    save_history=False,
+):
+    """End one warmup leapfrog of a lane, whichever schedule adapts its chain.
+
+    The lane begins its next transition (`restart`) or subtree (`doubling`) with the
+    tuning in `next_stats`. `finishing` marks a chain whose warmup ends in this round,
+    `failed` one that ran out of adaptive windows (None for a schedule that cannot).
+
+    In `warmup` (`stream` false) both leave their lane, which then waits for a chain.
+    In a stream every lane keeps its chain: a finishing one starts sampling transition
+    zero from its current state with `sampling_key`, the independent key that
+    `warmup().jobs` carries; a failed one leaves its lane; and a lane that was already
+    sampling (not `warming`) keeps its tuning and reports the transition it completed.
+    `event(next_stats)` gives the diagnostics of this round for an `on_warmup` callback.
+    With `save_history`, the last value says whether a warmup transition completed.
+    """
+    if not stream:
+        lane = _begin_next(_tuned(chain, next_stats, centering), lane, restart, doubling)
+        active = lane.active & ~finishing
+        active = active if failed is None else active & ~failed
+        return lane._replace(active=active), next_stats
+    keep = lane.active & ~warming & ended
+    next_stats = _where(warming, next_stats, stats)
+    updated = _tuned(chain, next_stats, centering)._replace(
+        key=jnp.where(finishing, sampling_key, chain.key)
+    )
+    lane = lane._replace(draw=jnp.where(finishing, 0, lane.draw))
+    if failed is not None:
+        lane = lane._replace(active=lane.active & ~failed)
+    lane = _begin_next(updated, lane, restart, doubling)
+    result = updated, lane, next_stats, rec, keep
+    if event is not None:
+        result = (*result, event(next_stats))
+    return (*result, warming & ended) if save_history else result
 
 
 def _stream_step(
@@ -981,11 +1087,7 @@ def _stream_step(
     )
     observation = observations[policy.evidence]
 
-    alpha = rec.acceptance_rate
-    symmetric_sum = stats.symmetric_sum
-    if acceptance == "symmetric":
-        symmetric_sum += 2 * jax.nn.sigmoid(-jnp.abs(delta))
-        alpha = symmetric_sum / rec.num_integration_steps
+    alpha, symmetric_sum = _acceptance(acceptance, stats, rec, delta)
 
     reports = warming & ended
     implied = _implied_inverse_step(alpha, chain.step_size, target)
@@ -1071,7 +1173,9 @@ def _stream_step(
         completed = (stats.transitions[0] + ended).astype(dtype)
         jittered = jittered * jnp.exp(-schedule.synchronize * _progress(completed, warming))
     if schedule.jitter > 0:
-        key = jax.random.fold_in(jax.random.fold_in(chain.key, lane.draw), 0x7A11)
+        key = jax.random.fold_in(
+            jax.random.fold_in(chain.key, lane.draw), _WARMUP_JITTER_TAG
+        )
         noise = jax.random.normal(key, (), dtype)
         jittered = jittered * jnp.exp(schedule.jitter * noise)
     if centering is not None:
@@ -1079,45 +1183,47 @@ def _stream_step(
         recharted = _rechart(centering, lane.proposal, chain.chart, fit.centering)
         lane = lane._replace(proposal=_where(install, recharted, lane.proposal))
         fit = fit._replace(chart=jnp.where(install, fit.centering, fit.chart))
+    # A freeze abandons the trajectory in progress: its gradients count, it does not.
     spent = jnp.where(ended | freeze, rec.num_integration_steps, 0)
-    next_stats = Adaptation(
-        jnp.where(freeze, step, jnp.where(ended, jittered, stats.step)),
-        jnp.where(freeze | ended, metric, stats.metric),
-        stats.dual,
-        jnp.where(ended, 0, symmetric_sum),
-        fit,
-        jnp.where(freeze, 1, stats.phase),
-        stats.failed,
-        stats.evaluations.at[0].add(spent),
-        stats.transitions.at[0].add(ended.astype(jnp.int32)),
-        stats.divergences.at[0].add((ended & rec.is_divergent).astype(jnp.int32)),
+    next_stats = stats._replace(
+        step=jnp.where(freeze, step, jnp.where(ended, jittered, stats.step)),
+        metric=jnp.where(freeze | ended, metric, stats.metric),
+        symmetric_sum=jnp.where(ended, 0, symmetric_sum),
+        fit=fit,
+        phase=jnp.where(freeze, 1, stats.phase),
+        **_counted(stats, 0, spent, ended, rec.is_divergent),
     )
-    restart, doubling = ended | freeze, sub_done | freeze
-    if not stream:
-        lane = _begin_next(_tuned(chain, next_stats, centering), lane, restart, doubling)
-        return lane._replace(active=lane.active & ~freeze), next_stats
-    keep = lane.active & ~warming & ended
-    next_stats = _where(warming, next_stats, stats)
-    updated = _tuned(chain, next_stats, centering)._replace(
-        key=jnp.where(freeze, sampling_key, chain.key)
-    )
-    lane = lane._replace(draw=jnp.where(freeze, 0, lane.draw))
-    lane = _begin_next(updated, lane, restart, doubling)
-    result = updated, lane, next_stats, rec, keep
-    if observe:
-        event = _StepEvents(
-            freeze,
-            reports & rec.is_divergent,
-            stats.phase,
-            next_stats.evaluations[0],
-            next_stats.transitions[0],
-            next_stats.divergences[0],
-            stable,
-            statistic,
-            None,
+
+    def event(next_stats):
+        return _StepEvents(
+            closed=freeze,
+            divergent=reports & rec.is_divergent,
+            phase=stats.phase,
+            evaluations=next_stats.evaluations[0],
+            transitions=next_stats.transitions[0],
+            divergences=next_stats.divergences[0],
+            stable=stable,
+            span=statistic,
+            evidence=None,
         )
-        result = (*result, event)
-    return (*result, reports) if save_history else result
+
+    return _finish_step(
+        chain,
+        lane,
+        stats,
+        next_stats,
+        rec,
+        ended,
+        finishing=freeze,
+        restart=ended | freeze,
+        doubling=sub_done | freeze,
+        stream=stream,
+        centering=centering,
+        warming=warming,
+        sampling_key=sampling_key,
+        event=event if observe else None,
+        save_history=save_history,
+    )
 
 
 def _warm_step(
@@ -1155,7 +1261,7 @@ def _warm_step(
             observe=observe,
             save_history=save_history,
         )
-    chain = chain._replace(step_size=stats.step, inverse_mass=stats.metric)
+    chain = _tuned(chain, stats)
     lane, rec, ended, sub_done, leaf, prob, delta, take_leaf, take_tree = _advance(
         logdensity,
         max_depth,
@@ -1204,12 +1310,7 @@ def _warm_step(
             final,
         )
 
-    alpha = rec.acceptance_rate
-    symmetric_sum = stats.symmetric_sum
-    if acceptance != "mean":
-        symmetric_sum += 2 * jax.nn.sigmoid(-jnp.abs(delta))
-        use_symmetric = final if acceptance == "late_symmetric" else True
-        alpha = jnp.where(use_symmetric, symmetric_sum / rec.num_integration_steps, alpha)
+    alpha, symmetric_sum = _acceptance(acceptance, stats, rec, delta, final)
     dual, step = _dual(stats.dual, alpha, target)
     reset = boundary & ~final & restart_dual
     smoothed = jnp.exp(dual.log_average)
@@ -1218,57 +1319,64 @@ def _warm_step(
     failed = boundary & (phase == last - 1) & ~stable if adaptive else jnp.bool_(False)
     new_phase = jnp.where(boundary & ~final & stable, last, phase + boundary)
     next_stats = Adaptation(
-        jnp.where(ended, step, stats.step),
-        metric,
-        _where(ended, dual, stats.dual),
-        jnp.where(ended, 0, symmetric_sum),
-        fit,
-        new_phase,
-        failed,
-        stats.evaluations.at[phase].add(jnp.where(ended, rec.num_integration_steps, 0)),
-        stats.transitions.at[phase].add(ended.astype(jnp.int32)),
-        stats.divergences.at[phase].add((ended & rec.is_divergent).astype(jnp.int32)),
+        step=jnp.where(ended, step, stats.step),
+        metric=metric,
+        dual=_where(ended, dual, stats.dual),
+        symmetric_sum=jnp.where(ended, 0, symmetric_sum),
+        fit=fit,
+        phase=new_phase,
+        failed=failed,
+        **_counted(
+            stats,
+            phase,
+            jnp.where(ended, rec.num_integration_steps, 0),
+            ended,
+            rec.is_divergent,
+        ),
     )
     if stream:
         warming = lane.active & (stats.phase < budgets.size)
-        ready = warming & boundary & final
-        keep = lane.active & ~warming & ended
-        next_stats = _where(warming, next_stats, stats)
-        updated = chain._replace(
-            key=jnp.where(ready, sampling_key, chain.key),
-            step_size=next_stats.step,
-            inverse_mass=next_stats.metric,
+        # Not `boundary & final` alone: a lane whose chain failed runs on, without a
+        # chain, in the final window that the failure moved it to.
+        finishing = warming & boundary & final
+    else:
+        warming, finishing = None, boundary & final
+
+    def event(next_stats):
+        return _StepEvents(
+            closed=warming & boundary,
+            divergent=warming & ended & rec.is_divergent,
+            phase=phase,
+            evaluations=evaluations,
+            transitions=transitions,
+            divergences=next_stats.divergences[phase],
+            stable=stable,
+            span=span,
+            evidence=evidence if window_evidence else None,
         )
-        # _advance has already kept the accepted position and its gradient. Start
-        # sampling transition zero with the same independent key as warmup().jobs.
-        lane = lane._replace(
-            draw=jnp.where(ready, 0, lane.draw), active=lane.active & ~failed
-        )
-        lane = _begin_next(updated, lane, ended, sub_done)
-        result = updated, lane, next_stats, rec, keep
-        if observe:
-            event = _StepEvents(
-                warming & boundary,
-                warming & ended & rec.is_divergent,
-                phase,
-                evaluations,
-                transitions,
-                next_stats.divergences[phase],
-                stable,
-                span,
-                evidence if window_evidence else None,
-            )
-            result = (*result, event)
-        return (*result, warming & ended) if save_history else result
-    updated = chain._replace(step_size=next_stats.step, inverse_mass=metric)
-    lane = _begin_next(updated, lane, ended, sub_done)
-    return lane._replace(active=lane.active & ~(boundary & final) & ~failed), next_stats
+
+    # A window boundary ends a transition, so the lane begins whatever just ended.
+    return _finish_step(
+        chain,
+        lane,
+        stats,
+        next_stats,
+        rec,
+        ended,
+        finishing=finishing,
+        restart=ended,
+        doubling=sub_done,
+        stream=stream,
+        failed=failed,
+        warming=warming,
+        sampling_key=sampling_key,
+        event=event if observe else None,
+        save_history=save_history,
+    )
 
 
 @lru_cache(maxsize=16)
 def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restart_dual):
-    n_windows = len(schedule.lengths())
-
     def refill(lanes, chains, stats, take, job, rows, data, shared_data):
         keys = jax.vmap(jax.random.split)(jax.random.wrap_key_data(rows.key))
         rows = rows._replace(key=jax.random.key_data(keys[:, 0]))
@@ -1282,21 +1390,9 @@ def _compiled_warmup(logdensity, max_depth, policy, schedule, acceptance, restar
             chains = chains._replace(
                 inverse_mass=jnp.where(take[:, None], metric, chains.inverse_mass)
             )
-            started = jax.vmap(
-                lambda chain, lane: _begin_doubling(_begin_transition(chain, lane))
-            )(chains, lanes)
-            lanes = jax.vmap(_where)(take, started, lanes)
-        initial = _initial_lanes(
-            lanes.proposal.position,
-            lanes.proposal.grad,
-            chains.step_size,
-            chains.inverse_mass,
-            _centering_chart(schedule, chains),
-            n_windows=n_windows,
-            policy=policy,
-            include_initial=getattr(policy, "include_initial", False),
-            streaming=isinstance(schedule, PooledStreaming),
-        )
+            # The momenta were drawn for the provided metric: begin again with this one.
+            lanes = jax.vmap(_where)(take, jax.vmap(_begin)(chains, lanes), lanes)
+        initial = _initial_lanes(policy, schedule, lanes, chains)
         if isinstance(schedule, PooledStreaming):
             initial = _start_stream(initial, take)
         valid = jnp.isfinite(lanes.proposal.logdensity) & jnp.all(
@@ -1395,9 +1491,7 @@ def _prepare_warmup(
     ):
         raise ValueError("Structured adaptation monitors its window of selected draws.")
     budgets = schedule.lengths()
-    max_depth = index(max_depth)
-    if not 1 <= max_depth <= 30:
-        raise ValueError("max_depth must be between 1 and 30.")
+    max_depth = _check_max_depth(max_depth)
     longest = 2**max_depth - 1
     clocks = (
         ()
@@ -1485,17 +1579,10 @@ def _check_streaming(diagonal, structured, queue, width, n_jobs, acceptance, res
         raise ValueError("PooledStreaming fits a diagonal metric; omit structured factors.")
     default = DiagonalAdaptation()
     ignored = [
-        name
-        for name in (
-            "memory",
-            "update_interval",
-            "switch_interval",
-            "variance",
-            "include_initial",
-            "update_clock",
-            "switch_clock",
-        )
-        if getattr(diagonal, name) != getattr(default, name)
+        field.name
+        for field in fields(DiagonalAdaptation)
+        if field.name not in _POOLED_FIELDS
+        and getattr(diagonal, field.name) != getattr(default, field.name)
     ]
     if ignored:
         raise ValueError(
@@ -1579,18 +1666,10 @@ def warmup(
         queue.chart,
         uturn_stan=uturn_stan,
     )
-    stats = _initial_lanes(
-        lanes.proposal.position,
-        lanes.proposal.grad,
-        jnp.ones(width, dtype),
-        chains.inverse_mass,
-        _centering_chart(schedule, chains),
-        n_windows=n_windows,
-        policy=policy,
-        streaming=isinstance(schedule, PooledStreaming),
-    )
+    # Placeholders: the first refill replaces the state of every lane.
+    stats = _initial_lanes(policy, schedule, lanes, chains)
     keys = np.empty_like(queue.key)
-    learned = _centering_chart(schedule, chains) is not None
+    learned = _centering(schedule) is not None
     frozen = Jobs(
         keys,
         np.empty_like(queue.position),
